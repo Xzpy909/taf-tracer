@@ -1,0 +1,49 @@
+taf-tracer
+Copyright (c) 2026 xzpy
+
+https://github.com/Xzpy909/taf-tracer
+
+
+Libraries
+
+taf-tracer uses these libraries. Their code is not in this repository: Cargo downloads it when
+building, and each library comes with its own license and copyright notices. Programs that contain
+taf-tracer contain these libraries too, so their licenses apply when passing such programs on.
+
+- lepton_jpeg, Copyright (c) Microsoft Corporation, Apache License 2.0
+  https://github.com/microsoft/lepton_jpeg_rust
+  Packs JPEG pictures. It is a port of Lepton by Dropbox, also under the Apache License 2.0
+  (https://github.com/dropbox/lepton), and includes parts of libwebp, under the BSD 3-Clause License
+  (https://github.com/webmproject/libwebp).
+- reed-solomon-simd, MIT License and BSD 3-Clause License
+  https://github.com/AndersTrier/reed-solomon-simd
+  The Reed-Solomon code for recovery data. It is based on Leopard-RS
+  (https://github.com/catid/leopard).
+- aes-gcm, argon2, blake2 and zeroize, by the RustCrypto project, MIT License or Apache License 2.0
+  https://github.com/RustCrypto
+  Encryption, keys from passwords, and finding files that are the same.
+- getrandom, by the Rand project, MIT License or Apache License 2.0
+  https://github.com/rust-random/getrandom
+  Random numbers for encryption.
+- rpassword, Apache License 2.0
+  https://github.com/conradkleinespel/rpassword
+  Asks for passwords in the command.
+- extract-tracer, by xzpy
+  https://github.com/Xzpy909/extract-tracer
+  Writes files when unpacking.
+
+These libraries use others in turn. `cargo metadata` lists all of them with their licenses.
+
+
+Methods
+
+- The profiles `normal` and `small` follow the ideas of LZMA, the method of 7-Zip.
+  https://www.7-zip.org
+- The checksum of the format is XXH64, from xxHash.
+  https://github.com/Cyan4973/xxHash
+
+
+Test data
+
+- `cargo bench` downloads files of the Silesia corpus. They are not in this repository.
+  https://github.com/MiloszKrajewski/SilesiaCorpus
