@@ -1,0 +1,428 @@
+use crate::codec::{self, Method};
+use crate::entry::Entry;
+use crate::error::{Error, Result, corrupt};
+use crate::hash::hash;
+use crate::index::{self, Block, FOOTER, Footer, HEADER};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+
+trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// Limits for unpacking, which protect against archives that were made to use up all memory or
+/// all space on the disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Limits {
+    /// How much one pass over an archive may unpack in total, in bytes. This includes data that
+    /// has to be unpacked only to get to what is behind it. There is no such limit by default.
+    pub max_size: Option<u64>,
+    /// How many times larger than the archive the unpacked data may be. This only counts from
+    /// [`free_size`](Self::free_size) on. The default is 2000.
+    pub max_ratio: Option<u64>,
+    /// How much can always be unpacked, whatever the ratio is. The default is 1 GiB.
+    pub free_size: u64,
+    /// How much memory may be used. The default is 4 GiB. With more memory, more blocks can be
+    /// unpacked at the same time.
+    pub max_memory: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_size: None,
+            max_ratio: Some(2000),
+            free_size: 1 << 30,
+            max_memory: 1 << 32,
+        }
+    }
+}
+
+impl Limits {
+    /// Does not limit how much is unpacked, but still how much memory is used. This is for
+    /// archives that are your own.
+    pub fn trusted() -> Self {
+        Limits {
+            max_size: None,
+            max_ratio: None,
+            ..Limits::default()
+        }
+    }
+
+    fn budget(&self, packed: u64) -> u64 {
+        let by_ratio = match self.max_ratio {
+            Some(r) => packed.saturating_mul(r).max(self.free_size),
+            None => u64::MAX,
+        };
+        by_ratio.min(self.max_size.unwrap_or(u64::MAX))
+    }
+}
+
+/// A block, and where it is.
+struct Place {
+    block: Block,
+    packed_start: u64,
+    /// Where its data starts in the data of all files.
+    start: u64,
+}
+
+struct Shared {
+    file: Mutex<Box<dyn ReadSeek>>,
+    len: u64,
+    limits: Limits,
+    threads: usize,
+    blocks: Vec<Place>,
+    entries: Vec<Entry>,
+    /// Where the data of each entry starts in the data of all files.
+    starts: Vec<u64>,
+}
+
+impl Shared {
+    fn file(&self) -> MutexGuard<'_, Box<dyn ReadSeek>> {
+        // If another thread panicked while it had the file, only its position may be wrong.
+        self.file.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// An archive that can be read.
+///
+/// Only its list of entries is in memory, so it can be of any size. To read a single file, only
+/// the blocks that it is in have to be unpacked.
+pub struct Archive {
+    shared: Arc<Shared>,
+}
+
+/// Reads `n` bytes. Memory is only used for bytes that are there.
+fn read_vec(from: &mut dyn ReadSeek, start: u64, n: u64) -> Result<Vec<u8>> {
+    from.seek(SeekFrom::Start(start))?;
+    let mut v = Vec::new();
+    from.take(n).read_to_end(&mut v)?;
+    if v.len() as u64 == n {
+        Ok(v)
+    } else {
+        Err(crate::error::EARLY_END)
+    }
+}
+
+fn unpack(
+    method: Method,
+    packed: Vec<u8>,
+    size: u64,
+    block: Option<&Block>,
+    sum: u64,
+) -> Result<Vec<u8>> {
+    let mut data = codec::unpack(method, packed, size as usize)?;
+    for p in block.map(|b| &b.parts[..]).unwrap_or_default() {
+        p.filter.undo(&mut data[p.start..p.end]);
+    }
+    if hash(&data) != sum {
+        return Err(Error::Checksum);
+    }
+    Ok(data)
+}
+
+impl Archive {
+    /// Opens an archive in a file.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with(path, Limits::default())
+    }
+
+    /// Opens an archive in a file, with other limits than the default ones.
+    pub fn open_with(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
+        Self::from_reader(File::open(path)?, limits)
+    }
+
+    /// Opens an archive from anything that can be read, such as an [`io::Cursor`]. The archive
+    /// must be all there is, wherever the position of the reader is.
+    pub fn from_reader(
+        mut reader: impl Read + Seek + Send + 'static,
+        limits: Limits,
+    ) -> Result<Self> {
+        let len = reader.seek(SeekFrom::End(0))?;
+        let header = read_vec(&mut reader, 0, len.min(HEADER as u64))?;
+        index::check_header(&header)?;
+        let (Some(header), Some(end)) = (
+            header.first_chunk(),
+            len.checked_sub(FOOTER as u64)
+                .filter(|e| *e >= HEADER as u64),
+        ) else {
+            return Err(crate::error::EARLY_END);
+        };
+        let footer = read_vec(&mut reader, end, FOOTER as u64)?;
+        let footer = footer.first_chunk().ok_or(crate::error::EARLY_END)?;
+        let footer = Footer::from_bytes(header, footer)?;
+        if footer.start.checked_add(footer.packed) != Some(end) {
+            return corrupt("the index is not where it should be");
+        }
+        if footer.size > limits.max_memory.min(limits.budget(len)).min(1 << 31) {
+            return Err(Error::LimitExceeded("the index is too large"));
+        }
+        let packed = read_vec(&mut reader, footer.start, footer.packed)?;
+        let data = unpack(footer.method, packed, footer.size, None, footer.hash)?;
+        let (blocks, entries) = index::read(&data, limits.max_memory)?;
+
+        let mut packed_start = HEADER as u64;
+        let mut start = 0u64;
+        let blocks: Vec<_> = blocks
+            .into_iter()
+            .map(|block| {
+                let place = Place {
+                    packed_start,
+                    start,
+                    block,
+                };
+                packed_start = packed_start.saturating_add(place.block.packed);
+                start = start.saturating_add(place.block.size);
+                place
+            })
+            .collect();
+        if packed_start != footer.start {
+            return corrupt("the blocks have the wrong sizes");
+        }
+        let mut total = 0u64;
+        let starts = entries
+            .iter()
+            .map(|e| {
+                let start = total;
+                total = total.saturating_add(e.size);
+                start
+            })
+            .collect();
+        if total != start {
+            return corrupt("the files do not have the same size as the blocks");
+        }
+        Ok(Archive {
+            shared: Arc::new(Shared {
+                file: Mutex::new(Box::new(reader)),
+                len,
+                limits,
+                threads: thread::available_parallelism().map_or(1, |n| n.get()),
+                blocks,
+                entries,
+                starts,
+            }),
+        })
+    }
+
+    /// Sets how many blocks are unpacked at the same time, if there is enough memory. The default
+    /// is the number of processors. This does nothing while a [`Walk`] is in use.
+    pub fn set_threads(&mut self, threads: usize) {
+        if let Some(s) = Arc::get_mut(&mut self.shared) {
+            s.threads = threads.max(1);
+        }
+    }
+
+    /// All entries, in the order that they have in the archive.
+    pub fn entries(&self) -> &[Entry] {
+        &self.shared.entries
+    }
+
+    /// The size of the archive itself, in bytes.
+    pub fn packed_size(&self) -> u64 {
+        self.shared.len
+    }
+
+    /// Goes over all entries and their data. This is the fastest way to read more than one entry.
+    pub fn walk(&self) -> Walk {
+        Walk {
+            budget: self.shared.limits.budget(self.shared.len),
+            shared: self.shared.clone(),
+            next: 0,
+            pos: 0,
+            end: 0,
+            current: None,
+            ahead: VecDeque::new(),
+        }
+    }
+
+    /// Reads the data of the entry with this number, counted from 0.
+    pub fn read_entry(&self, index: usize) -> Result<Walk> {
+        if index >= self.shared.entries.len() {
+            return Err(Error::InvalidInput(format!(
+                "the archive has no entry {index}"
+            )));
+        }
+        let mut walk = self.walk();
+        walk.next = index;
+        walk.next_entry();
+        Ok(walk)
+    }
+}
+
+type Data = Result<Vec<u8>>;
+
+/// Goes over the entries of an archive. This implements [`Read`] for the data of the current
+/// entry. Data that is not read is skipped, and if possible not even unpacked.
+///
+/// All data was checked with its checksum before it comes out of here.
+///
+/// ```no_run
+/// # fn main() -> taf_tracer::Result<()> {
+/// let archive = taf_tracer::Archive::open("album.taf")?;
+/// let mut walk = archive.walk();
+/// while let Some(entry) = walk.next_entry() {
+///     if entry.path.ends_with(".txt") {
+///         std::io::copy(&mut walk, &mut std::io::stdout())?;
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub struct Walk {
+    shared: Arc<Shared>,
+    /// The number of the next entry.
+    next: usize,
+    /// The part of the data of all files that belongs to the current entry, and was not read.
+    pos: u64,
+    end: u64,
+    current: Option<(usize, Vec<u8>)>,
+    /// Blocks that are being unpacked because they will be needed soon.
+    ahead: VecDeque<(usize, JoinHandle<Data>)>,
+    /// How much may still be unpacked.
+    budget: u64,
+}
+
+impl Walk {
+    /// Goes to the next entry, whether or not the data of the current one was read. Returns None
+    /// after the last one.
+    pub fn next_entry(&mut self) -> Option<&Entry> {
+        let e = self.shared.entries.get(self.next);
+        self.pos = self.end;
+        if let Some(e) = e {
+            self.pos = self.shared.starts[self.next];
+            self.end = self.pos + e.size;
+            self.next += 1;
+        }
+        e
+    }
+
+    /// The current entry.
+    pub fn entry(&self) -> Option<&Entry> {
+        self.shared.entries.get(self.next.checked_sub(1)?)
+    }
+
+    /// Starts to unpack a block in another thread.
+    fn start(&mut self, index: usize) -> Result<()> {
+        let place = &self.shared.blocks[index];
+        self.budget = self
+            .budget
+            .checked_sub(place.block.size)
+            .ok_or(Error::LimitExceeded("the archive unpacks to too much data"))?;
+        let packed = read_vec(
+            &mut *self.shared.file(),
+            place.packed_start,
+            place.block.packed,
+        )?;
+        let shared = self.shared.clone();
+        let job = move || {
+            let b = &shared.blocks[index].block;
+            unpack(b.method, packed, b.size, Some(b), b.hash)
+        };
+        self.ahead
+            .push_back((index, thread::Builder::new().spawn(job)?));
+        Ok(())
+    }
+
+    /// How many blocks like this one to unpack at the same time.
+    fn width(&self, index: usize) -> usize {
+        let b = &self.shared.blocks[index].block;
+        let memory = b.size + b.packed + b.method.unpack_memory();
+        let most = self.shared.limits.max_memory / memory;
+        self.shared
+            .threads
+            .min(usize::try_from(most).unwrap_or(usize::MAX))
+    }
+
+    /// Makes a block the current one.
+    fn load(&mut self, index: usize) -> Result<()> {
+        let place = &self.shared.blocks[index];
+        let width = self.width(index);
+        if width == 0 {
+            return Err(Error::LimitExceeded("the archive needs too much memory"));
+        }
+        // If the last block was needed too, then most likely all of them are. Otherwise only
+        // unpack what the current entry needs for sure.
+        let goes_on = match &self.current {
+            Some((last, _)) => last + 1 == index,
+            None => index == 0 && self.next == 1,
+        };
+        let mut last = index;
+        while last + 1 < self.shared.blocks.len()
+            && last + 1 < index + width
+            && (goes_on || self.shared.blocks[last + 1].start < self.end)
+        {
+            last += 1;
+        }
+        debug_assert!(place.start <= self.pos);
+        self.current = None;
+        while self.ahead.front().is_some_and(|(i, _)| *i != index) {
+            self.ahead.pop_front();
+        }
+        let first = self.ahead.back().map_or(index, |(i, _)| i + 1);
+        for i in first..=last {
+            match self.start(i) {
+                Ok(()) => {}
+                Err(e) if i == index => return Err(e),
+                // This will be reported if the block is really needed.
+                Err(_) => break,
+            }
+        }
+        let Some((_, job)) = self.ahead.pop_front() else {
+            return corrupt("a block is missing");
+        };
+        let data = job
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p))?;
+        self.current = Some((index, data));
+        Ok(())
+    }
+
+    /// The rest of the current entry, as far as it is in one block. It is empty at the end.
+    fn available(&mut self) -> Result<&[u8]> {
+        if self.pos == self.end {
+            return Ok(&[]);
+        }
+        let blocks = &self.shared.blocks;
+        let is_in = |i: usize| {
+            let b = &blocks[i];
+            (b.start..b.start + b.block.size).contains(&self.pos)
+        };
+        if !self.current.as_ref().is_some_and(|(i, _)| is_in(*i)) {
+            let index = blocks.partition_point(|b| b.start <= self.pos) - 1;
+            self.load(index)?;
+        }
+        let Some((index, data)) = &self.current else {
+            return Ok(&[]);
+        };
+        let start = self.shared.blocks[*index].start;
+        let end = (self.end - start).min(data.len() as u64) as usize;
+        Ok(&data[(self.pos - start) as usize..end])
+    }
+
+    /// Calls `f` with all data of the current entry that was not read yet, in pieces.
+    pub(crate) fn for_each(&mut self, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        loop {
+            let data = self.available()?;
+            if data.is_empty() {
+                return Ok(());
+            }
+            let n = data.len() as u64;
+            f(data)?;
+            self.pos += n;
+        }
+    }
+}
+
+impl Read for Walk {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let data = self.available()?;
+        let n = data.len().min(out.len());
+        out[..n].copy_from_slice(&data[..n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}

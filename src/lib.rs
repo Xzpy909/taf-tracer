@@ -1,0 +1,58 @@
+//! Reads and writes the Tracer Archive Format (`.taf`), which stores files and folders in less
+//! space.
+//!
+//! [`ArchiveWriter`] makes an archive. Its [`Profile`] says whether it should be fast or small.
+//! [`Archive`] reads one. Both use all processors, and the archive can be larger than the memory.
+//!
+//! ```no_run
+//! use taf_tracer::{Archive, ArchiveWriter, ExtractOptions, Profile, WriteOptions};
+//!
+//! # fn main() -> taf_tracer::Result<()> {
+//! let options = WriteOptions::default().profile(Profile::Fast);
+//! let mut archive = ArchiveWriter::create("album.taf", &options)?;
+//! let report = archive.add_tree("Moonforge", "Moonforge")?;
+//! for (path, reason) in &report.skipped {
+//!     eprintln!("skipped {}: {reason}", path.display());
+//! }
+//! archive.finish()?;
+//!
+//! let archive = Archive::open("album.taf")?;
+//! for entry in archive.entries() {
+//!     println!("{} ({} bytes)", entry.path, entry.size);
+//! }
+//! let report = archive.extract("copy", &ExtractOptions::default())?;
+//! for (path, reason) in &report.skipped {
+//!     eprintln!("skipped {path}: {reason}");
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Archives can come from strangers, so no part of them is trusted: damaged ones give an
+//! [`Error`], and [`Limits`] protect against small archives that unpack to enormous files.
+//!
+//! The format can still change. Until the first stable release, do not keep your only copy of
+//! something in it.
+
+#![deny(unsafe_code)]
+
+mod archive;
+mod codec;
+mod entry;
+mod error;
+mod extract;
+mod filter;
+mod hash;
+mod index;
+mod parallel;
+mod skip;
+mod tree;
+mod writer;
+
+pub use archive::{Archive, Limits, Walk};
+pub use entry::{Entry, EntryKind};
+pub use error::{Error, Result};
+pub use extract::{ExtractOptions, ExtractReport};
+pub use skip::SkipReason;
+pub use tree::TreeReport;
+pub use writer::{ArchiveWriter, FileOptions, Profile, WriteOptions};

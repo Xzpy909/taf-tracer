@@ -1,0 +1,442 @@
+use crate::codec::{self, Effort};
+use crate::entry::{Entry, EntryKind};
+use crate::error::{Error, Result};
+use crate::filter::{Filter, Section};
+use crate::hash::hash;
+use crate::index::{self, Block, Footer, HEADER, MAX_BLOCK, Part};
+use std::collections::{HashSet, VecDeque};
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::thread::{self, JoinHandle};
+use std::time::SystemTime;
+
+/// How much time to spend on making an archive smaller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Profile {
+    /// Do not pack the data at all. This is best for files that are packed already, such as
+    /// videos.
+    Stored,
+    /// As fast as possible. This is for moving many files from one place to another, where one
+    /// packed file is faster than all of them.
+    Fastest,
+    /// Fast, but smaller than `Fastest`, and just as fast to unpack.
+    Fast,
+    /// Good for most files.
+    #[default]
+    Normal,
+    /// Smaller than `Normal`, for more time and memory. It is as fast to unpack.
+    Small,
+    /// As small as possible, with experimental methods. It is very slow, and just as slow to
+    /// unpack.
+    Smallest,
+}
+
+impl Profile {
+    fn effort(self) -> Effort {
+        match self {
+            Profile::Stored => Effort::Stored,
+            Profile::Fastest => Effort::FASTEST,
+            Profile::Fast => Effort::FAST,
+            Profile::Normal => Effort::NORMAL,
+            Profile::Small => Effort::SMALL,
+            Profile::Smallest => Effort::Mix,
+        }
+    }
+
+    fn block_size(self) -> u64 {
+        match self {
+            Profile::Stored | Profile::Fastest => 1 << 22,
+            Profile::Fast => 1 << 23,
+            Profile::Normal => 1 << 24,
+            Profile::Small | Profile::Smallest => 1 << 26,
+        }
+    }
+}
+
+/// Settings for an [`ArchiveWriter`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WriteOptions {
+    /// How to pack the data.
+    pub profile: Profile,
+    /// How many blocks to pack at the same time. The default is the number of processors.
+    pub threads: Option<usize>,
+    /// How much data to pack together. The default depends on the profile, from 4 MiB to 64 MiB.
+    ///
+    /// Larger blocks make the archive smaller, but use more memory, and it takes longer to read
+    /// a single file.
+    pub block_size: Option<u64>,
+    /// How much memory to use, if one block does not need more. This can mean that fewer blocks
+    /// are packed at the same time. The default is 4 GiB.
+    pub max_memory: Option<u64>,
+}
+
+impl WriteOptions {
+    /// Sets [`profile`](Self::profile).
+    pub fn profile(mut self, profile: Profile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Sets [`threads`](Self::threads).
+    pub fn threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads);
+        self
+    }
+
+    /// Sets [`block_size`](Self::block_size).
+    pub fn block_size(mut self, size: u64) -> Self {
+        self.block_size = Some(size);
+        self
+    }
+
+    /// Sets [`max_memory`](Self::max_memory).
+    pub fn max_memory(mut self, size: u64) -> Self {
+        self.max_memory = Some(size);
+        self
+    }
+}
+
+/// Details of an entry of an [`ArchiveWriter`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FileOptions {
+    /// When the file was modified.
+    pub modified: Option<SystemTime>,
+    /// The permissions as in Unix, with the bits `0o7777`.
+    pub mode: Option<u32>,
+}
+
+impl FileOptions {
+    /// Sets [`modified`](Self::modified).
+    pub fn modified(mut self, time: SystemTime) -> Self {
+        self.modified = Some(time);
+        self
+    }
+
+    /// Sets [`mode`](Self::mode).
+    pub fn mode(mut self, mode: u32) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+}
+
+/// Writes an archive.
+///
+/// ```no_run
+/// use std::io::Write;
+/// use taf_tracer::{ArchiveWriter, FileOptions, Profile, WriteOptions};
+///
+/// # fn main() -> taf_tracer::Result<()> {
+/// let options = WriteOptions::default().profile(Profile::Small);
+/// let mut archive = ArchiveWriter::create("album.taf", &options)?;
+/// let details = FileOptions::default();
+/// archive.add_file("Moonforge/notes.txt", &details, &b"Remaster this one"[..])?;
+///
+/// // Or piece by piece:
+/// archive.start_file("Moonforge/log.txt", &details)?;
+/// writeln!(archive, "started")?;
+/// writeln!(archive, "done")?;
+///
+/// // Or everything in a folder:
+/// archive.add_tree("Calypso", "Calypso")?;
+///
+/// archive.finish()?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Files are packed together with those before them. So the archive is smaller if similar files
+/// are next to each other. [`add_tree`](Self::add_tree) sorts them by itself.
+///
+/// Without [`finish`](Self::finish), the archive has no list of its entries, and cannot be read.
+pub struct ArchiveWriter<W: Write> {
+    out: W,
+    profile: Profile,
+    block_size: usize,
+    threads: usize,
+    /// Data that is not in a full block yet.
+    data: Vec<u8>,
+    parts: Vec<Part>,
+    /// Where the data of the current file starts in `data`.
+    file_start: usize,
+    /// How much of the current file is in earlier blocks, and its filters if there is any.
+    file_pos: u64,
+    file_filters: Option<Vec<Section>>,
+    is_in_file: bool,
+    /// Blocks that are being packed, in their order.
+    jobs: VecDeque<JoinHandle<(Block, Vec<u8>)>>,
+    blocks: Vec<Block>,
+    entries: Vec<Entry>,
+    paths: HashSet<String>,
+    /// How much was written.
+    pos: u64,
+    /// Whether an error left something incomplete behind.
+    is_broken: bool,
+}
+
+impl ArchiveWriter<File> {
+    /// Makes a file for the archive. If there is a file with this name, it is replaced.
+    pub fn create(path: impl AsRef<Path>, options: &WriteOptions) -> Result<Self> {
+        Self::new(File::create(path)?, options)
+    }
+}
+
+impl<W: Write> ArchiveWriter<W> {
+    /// Writes an archive to `out`. This never goes back, so `out` can also be a connection to
+    /// another program or computer.
+    pub fn new(mut out: W, options: &WriteOptions) -> Result<Self> {
+        let block_size = options.block_size.unwrap_or(options.profile.block_size());
+        if !(1 << 16..=MAX_BLOCK).contains(&block_size) {
+            return Err(Error::InvalidInput(
+                "the size of a block must be from 64 KiB to 1 GiB".into(),
+            ));
+        }
+        let memory = options.profile.effort().memory(block_size);
+        let most = options.max_memory.unwrap_or(1 << 32) / memory;
+        let threads = options
+            .threads
+            .unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()));
+        out.write_all(&index::header())?;
+        Ok(ArchiveWriter {
+            out,
+            profile: options.profile,
+            block_size: block_size as usize,
+            threads: threads.min(most as usize).max(1),
+            data: Vec::new(),
+            parts: Vec::new(),
+            file_start: 0,
+            file_pos: 0,
+            file_filters: None,
+            is_in_file: false,
+            jobs: VecDeque::new(),
+            blocks: Vec::new(),
+            entries: Vec::new(),
+            paths: HashSet::new(),
+            pos: HEADER as u64,
+            is_broken: false,
+        })
+    }
+
+    /// Adds a file with all data that `data` gives. Returns the size of the data.
+    pub fn add_file(
+        &mut self,
+        path: &str,
+        options: &FileOptions,
+        mut data: impl Read,
+    ) -> Result<u64> {
+        self.start_file(path, options)?;
+        let mut buf = vec![0; 1 << 17];
+        let mut size = 0;
+        loop {
+            match data.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.write_data(&buf[..n])?;
+                    size += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    // A part of the file must not look as if it was all of it.
+                    self.is_broken = true;
+                    return Err(e.into());
+                }
+            }
+        }
+        self.end_file();
+        Ok(size)
+    }
+
+    /// Starts a file. Its data is what is written to this `ArchiveWriter` until the next entry.
+    pub fn start_file(&mut self, path: &str, options: &FileOptions) -> Result<()> {
+        self.begin(path, EntryKind::File, options)?;
+        self.file_start = self.data.len();
+        self.is_in_file = true;
+        Ok(())
+    }
+
+    /// Adds a folder. This is only necessary for folders that are empty, or to keep their details.
+    pub fn add_directory(&mut self, path: &str, options: &FileOptions) -> Result<()> {
+        let path = path.strip_suffix('/').unwrap_or(path);
+        self.begin(path, EntryKind::Directory, options)
+    }
+
+    /// Adds a link. The target is relative to the folder of the link.
+    pub fn add_symlink(&mut self, path: &str, target: &str, options: &FileOptions) -> Result<()> {
+        self.begin(path, EntryKind::Symlink, options)?;
+        if let Some(e) = self.entries.last_mut() {
+            e.link_target = Some(target.to_owned());
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.is_broken {
+            return Err(Error::InvalidInput(
+                "the archive is not complete after an earlier error".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self, path: &str, kind: EntryKind, options: &FileOptions) -> Result<()> {
+        self.check()?;
+        let is_valid =
+            !path.contains('\0') && path.split('/').all(|p| !matches!(p, "" | "." | ".."));
+        if !is_valid {
+            return Err(Error::InvalidInput(format!(
+                "{path:?} is not a possible path in an archive"
+            )));
+        }
+        // A file and a folder cannot have the same name either.
+        if !self.paths.insert(path.to_owned()) {
+            return Err(Error::InvalidInput(format!(
+                "{path:?} is in the archive already"
+            )));
+        }
+        self.end_file();
+        let mut entry = Entry::new(path.to_owned(), kind);
+        entry.modified = options.modified;
+        entry.mode = options.mode.map(|m| m & 0o7777);
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    pub(crate) fn write_data(&mut self, mut data: &[u8]) -> Result<()> {
+        self.check()?;
+        let Some(entry) = self.entries.last_mut().filter(|_| self.is_in_file) else {
+            return Err(Error::InvalidInput("there is no file to write to".into()));
+        };
+        entry.size += data.len() as u64;
+        // Until everything went well, this is not a complete archive.
+        self.is_broken = true;
+        while !data.is_empty() {
+            let n = data.len().min(self.block_size - self.data.len());
+            self.data.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            if self.data.len() == self.block_size {
+                self.end_block()?;
+            }
+        }
+        self.is_broken = false;
+        Ok(())
+    }
+
+    /// Notes which filter to use for the part of the current file that is in this block.
+    fn end_part(&mut self) {
+        let part = &self.data[self.file_start..];
+        if part.is_empty() || matches!(self.profile, Profile::Stored | Profile::Fastest) {
+            return;
+        }
+        let filters = self
+            .file_filters
+            .get_or_insert_with(|| Filter::choose(part));
+        for (range, filter) in filters {
+            // From positions in the file to positions in the block.
+            let to_block = |pos: u64| pos.saturating_sub(self.file_pos).min(part.len() as u64);
+            let (start, end) = (to_block(range.start), to_block(range.end));
+            if start < end {
+                self.parts.push(Part {
+                    start: self.file_start + start as usize,
+                    end: self.file_start + end as usize,
+                    filter: *filter,
+                });
+            }
+        }
+        self.file_pos += part.len() as u64;
+    }
+
+    fn end_file(&mut self) {
+        if self.is_in_file {
+            self.end_part();
+            self.file_filters = None;
+            self.file_pos = 0;
+            self.is_in_file = false;
+        }
+    }
+
+    /// Starts to pack the block in another thread.
+    fn end_block(&mut self) -> Result<()> {
+        if self.data.is_empty() {
+            return Ok(());
+        }
+        if self.is_in_file {
+            self.end_part();
+        }
+        self.file_start = 0;
+        let mut data = std::mem::take(&mut self.data);
+        let parts = std::mem::take(&mut self.parts);
+        let effort = self.profile.effort();
+        while self.jobs.len() >= self.threads {
+            self.write_block()?;
+        }
+        let job = move || {
+            let size = data.len() as u64;
+            let hash = hash(&data);
+            for p in &parts {
+                p.filter.apply(&mut data[p.start..p.end]);
+            }
+            let (method, packed) = codec::pack(data, effort);
+            let block = Block {
+                method,
+                packed: packed.len() as u64,
+                size,
+                hash,
+                parts,
+            };
+            (block, packed)
+        };
+        self.jobs.push_back(thread::Builder::new().spawn(job)?);
+        Ok(())
+    }
+
+    /// Writes the next packed block when it is done.
+    fn write_block(&mut self) -> Result<()> {
+        if let Some(job) = self.jobs.pop_front() {
+            let (block, packed) = job.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            self.out.write_all(&packed)?;
+            self.pos += block.packed;
+            self.blocks.push(block);
+        }
+        Ok(())
+    }
+
+    /// Writes the rest of the data and the list of entries, and returns the writer.
+    pub fn finish(mut self) -> Result<W> {
+        self.check()?;
+        self.end_file();
+        self.end_block()?;
+        while !self.jobs.is_empty() {
+            self.write_block()?;
+        }
+        let index = index::write(&self.blocks, &self.entries);
+        let (size, hash) = (index.len() as u64, hash(&index));
+        let (method, packed) = codec::pack(index, Effort::NORMAL);
+        let footer = Footer {
+            start: self.pos,
+            packed: packed.len() as u64,
+            size,
+            hash,
+            method,
+        };
+        self.out.write_all(&packed)?;
+        self.out.write_all(&footer.to_bytes())?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
+/// Writes data of the file that was started last.
+impl<W: Write> Write for ArchiveWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.write_data(data)?;
+        Ok(data.len())
+    }
+
+    /// Does nothing, as the data can only be packed well when there is enough of it.
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

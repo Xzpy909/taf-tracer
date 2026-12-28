@@ -1,21 +1,85 @@
 # taf-tracer
  
-A Rust library for the Tracer Archive Format (`.taf`), an archive format for storing files in less
-space.
+A Rust library and a command for the Tracer Archive Format (`.taf`), an archive format for storing
+files in less space.
  
 ## Status
  
-Just started. There is no code yet, and this page describes the plan.
+Archives can be made, listed, checked and unpacked. The format is not stable yet: the next version
+may not be able to read the archives of this one, so do not keep your only copy of something in it.
  
-## What it will be
+## The command
  
-- An encoder and a decoder for `.taf` archives, which hold files and folders. Compression is
-  lossless: every file comes out exactly as it went in.
-- Several compression profiles, from very fast to as small as possible, because a daily backup and
-  a long-term archive need different things.
-- A list of the contents, and single files, without unpacking the whole archive.
-- Checksums, so that damage is noticed. Damaged archives will give errors, and never a panic.
+`cargo install --path .` installs it. `taf help` shows all options.
+ 
+```text
+taf create album.taf Moonforge              pack a folder
+taf create -p fastest album.taf Moonforge   the same, to move it somewhere quickly
+taf list album.taf
+taf test album.taf
+taf extract album.taf -o copy               unpack everything to the folder `copy`
+taf extract album.taf Moonforge/notes.txt   unpack one file
+```
+ 
+## The library
+ 
+```rust
+use taf_tracer::{Archive, ArchiveWriter, ExtractOptions, Profile, WriteOptions};
+
+let options = WriteOptions::default().profile(Profile::Fast);
+let mut archive = ArchiveWriter::create("album.taf", &options)?;
+let report = archive.add_tree("Moonforge", "Moonforge")?;
+// `report.skipped` has what could not be added.
+archive.finish()?;
+
+let archive = Archive::open("album.taf")?;
+for entry in archive.entries() {
+    println!("{} ({} bytes)", entry.path, entry.size);
+}
+let report = archive.extract("copy", &ExtractOptions::default())?;
+// `report.skipped` has what was left out because it was not safe.
+```
+
+`cargo doc --open` shows the rest. The library needs Rust 1.88, and no other libraries.
+ 
+## Profiles
+ 
+| Profile | For | How it works |
+|---|---|---|
+| `stored` | files that are packed already | not packed |
+| `fastest` | moving many files | matches and Huffman codes |
+| `fast` | daily backups | the same, with a better search |
+| `normal` | most files | matches and arithmetic coding, like LZMA |
+| `small` | archives that are kept for long | the same, with a longer search and larger blocks |
+| `smallest` | experiments | context mixing: many models guess each bit, and small neural networks weigh them |
+ 
+Here is how they compare to 7-Zip 23.01, on a computer with four slow processors. The sizes are in
+percent of the original, and the times in seconds, for packing and unpacking.
+ 
+| | Program, 17 MB | | Source code, 32 MB | | Text, 32 MB | |
+|---|---|---|---|---|---|---|
+| `fastest` | 34.2 % | 0.05 / 0.02 | 18.1 % | 0.07 / 0.02 | 17.3 % | 0.06 / 0.02 |
+| `fast` | 26.7 % | 0.2 / 0.03 | 13.3 % | 0.2 / 0.02 | 14.1 % | 0.1 / 0.03 |
+| `normal` | 20.9 % | 6.6 / 0.3 | 11.0 % | 5.4 / 0.2 | 12.1 % | 4.9 / 0.2 |
+| `small` | 20.5 % | 10 / 0.3 | 10.0 % | 19 / 0.2 | 11.1 % | 12 / 0.3 |
+| `smallest` | 17.4 % | 39 / 40 | 7.5 % | 57 / 57 | 9.2 % | 66 / 68 |
+| 7z `-mx5` | 23.4 % | 4.2 / 0.3 | 10.7 % | 8.0 / 0.2 | 11.5 % | 5.1 / 0.2 |
+| 7z `-mx9` | 23.1 % | 4.4 / 0.2 | 10.2 % | 9.6 / 0.3 | 11.3 % | 6.1 / 0.2 |
+ 
+`small` and `smallest` use one processor for each 64 MiB of data, so they only get faster than this
+with more data. `-b` makes these blocks smaller.
+ 
+## What it does
+ 
+- Compression is lossless: every file comes out exactly as it went in.
+- Lists the contents, and unpacks single files without unpacking the whole archive.
+- Checksums for all data. Damaged archives give errors, and never a panic, and what is not in a
+  damaged block can still be read.
 - Archives larger than the memory of the computer.
+- Files cannot be written outside the folder that you unpack to, whatever names or links the archive
+  contains. Limits on the unpacked size protect against small archives that grow enormously.
+ 
+There is no encryption yet, and files cannot be added to an archive that exists.
  
 ## The format
  
@@ -31,12 +95,16 @@ What this means for your files:
   something in it.
 - An older version of the library will give a clear error for an archive that is too new for it.
  
+In short, the data of all files is cut into blocks, which are packed independently of each other.
+That is why all processors can work at the same time, and why a single file does not need the whole
+archive. The list of files comes at the end. The details are in `src/index.rs`.
+ 
 ## Speed and unsafe code
  
 Speed matters here, above all for the fast profiles and for unpacking. So the library may use
-`unsafe` code, for example for SIMD instructions, where measurements show that it makes a real
-difference. Each such place will have a comment that says why it is right, and the rest will be safe
-Rust.
+`unsafe` code where measurements show that it makes a real difference. For now there is one such
+place, which loads data into the cache of the processor before it is needed. It has a comment that
+says why it is right, and the rest is safe Rust.
  
 ## Tracer Zip
  

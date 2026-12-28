@@ -1,0 +1,152 @@
+//! Damaged archives give errors, and never a panic or wrong data.
+
+mod common;
+
+use common::*;
+use std::io::{Cursor, Read};
+use taf_tracer::*;
+
+fn files() -> [Vec<u8>; 4] {
+    [text(20_000), program(20_000), vec![0; 5000], noise(500)]
+}
+
+fn pack(profile: Profile) -> Vec<u8> {
+    let options = WriteOptions::default().profile(profile);
+    let mut w = ArchiveWriter::new(Vec::new(), &options).unwrap();
+    for (i, data) in files().iter().enumerate() {
+        w.add_file(&i.to_string(), &FileOptions::default(), &data[..])
+            .unwrap();
+    }
+    w.finish().unwrap()
+}
+
+/// Reads everything. Returns whether there was no error.
+fn is_fine(data: Vec<u8>, files: &[Vec<u8>]) -> bool {
+    let Ok(archive) = Archive::from_reader(Cursor::new(data), Limits::default()) else {
+        return false;
+    };
+    let mut fine = true;
+    let mut walk = archive.walk();
+    for file in files {
+        walk.next_entry().unwrap();
+        let mut out = Vec::new();
+        match walk.read_to_end(&mut out) {
+            Ok(_) => assert!(out == *file),
+            Err(_) => fine = false,
+        }
+    }
+    fine
+}
+
+#[test]
+fn changed_bytes() {
+    let files = files();
+    for profile in PROFILES {
+        let good = pack(profile);
+        assert!(is_fine(good.clone(), &files));
+        let mut r = Random(1);
+        let mut unnoticed = 0;
+        // The slowest profile gets fewer rounds.
+        let rounds = if profile == Profile::Smallest {
+            20
+        } else {
+            400
+        };
+        for i in 0..rounds {
+            let mut bad = good.clone();
+            // The start of the packed data has most of what can go wrong.
+            let end = if i % 2 == 0 { bad.len() } else { 400 };
+            for _ in 0..1 + r.below(3) {
+                let at = r.below(end);
+                bad[at] ^= 1 + r.below(255) as u8;
+            }
+            if bad == good {
+                continue;
+            }
+            // A few bits of the packed data do not matter, such as those after the last code in
+            // a byte. `is_fine` has checked that the unpacked data is right then.
+            unnoticed += is_fine(bad, &files) as usize;
+        }
+        assert!(unnoticed <= rounds / 50, "{profile:?}: {unnoticed}");
+    }
+}
+
+#[test]
+fn cut_off() {
+    let files = files();
+    for profile in [Profile::Fast, Profile::Normal] {
+        let good = pack(profile);
+        for n in (0..good.len())
+            .step_by(37)
+            .chain(good.len() - 60..good.len())
+        {
+            assert!(!is_fine(good[..n].to_vec(), &files), "{n}");
+        }
+        let mut longer = good.clone();
+        longer.push(0);
+        assert!(!is_fine(longer, &files));
+    }
+}
+
+#[test]
+fn other_blocks_can_still_be_read() {
+    let options = WriteOptions::default().block_size(1 << 16);
+    let mut w = ArchiveWriter::new(Vec::new(), &options).unwrap();
+    let data: Vec<_> = (0..6).map(|i| noise((1 << 16) - i)).collect();
+    for (i, data) in data.iter().enumerate() {
+        w.add_file(&i.to_string(), &FileOptions::default(), &data[..])
+            .unwrap();
+    }
+    let mut packed = w.finish().unwrap();
+    packed[(1 << 16) * 5 / 2] ^= 1;
+    let archive = Archive::from_reader(Cursor::new(packed), Limits::default()).unwrap();
+    let mut walk = archive.walk();
+    for (i, data) in data.iter().enumerate() {
+        walk.next_entry();
+        let mut out = Vec::new();
+        let result = walk.read_to_end(&mut out);
+        match i {
+            2 => assert!(result.is_err()),
+            // A little of this one is in the same block, or not.
+            3 => {}
+            _ => assert!(result.is_ok() && out == *data, "{i}"),
+        }
+    }
+}
+
+#[test]
+fn wrong_files() {
+    let open = |d: &[u8]| Archive::from_reader(Cursor::new(d.to_vec()), Limits::default());
+    for d in [&b""[..], b"PK\x03\x04", &[0; 100]] {
+        assert!(matches!(open(d), Err(Error::NotAnArchive)));
+    }
+    let mut newer = pack(Profile::Fast);
+    newer[8] = 99;
+    let e = open(&newer).err().unwrap();
+    assert!(matches!(e, Error::Version(99)));
+    assert!(e.to_string().contains("too new"), "{e}");
+}
+
+#[test]
+fn limits() {
+    let options = WriteOptions::default().profile(Profile::Normal);
+    let mut w = ArchiveWriter::new(Vec::new(), &options).unwrap();
+    let zeros = std::io::repeat(0).take(50_000_000);
+    w.add_file("zeros", &FileOptions::default(), zeros).unwrap();
+    let packed = w.finish().unwrap();
+    assert!(packed.len() < 1000);
+    let read = |limits: Limits| {
+        let archive = Archive::from_reader(Cursor::new(packed.clone()), limits)?;
+        std::io::copy(&mut archive.read_entry(0)?, &mut std::io::sink()).map_err(Error::from)
+    };
+    assert_eq!(read(Limits::default()).unwrap(), 50_000_000);
+    let mut strict = Limits::default();
+    strict.free_size = 1 << 20;
+    assert!(matches!(read(strict), Err(Error::LimitExceeded(_))));
+    let mut strict = Limits::default();
+    strict.max_size = Some(49_999_999);
+    assert!(matches!(read(strict), Err(Error::LimitExceeded(_))));
+    let mut strict = Limits::default();
+    strict.max_memory = 1 << 20;
+    assert!(matches!(read(strict), Err(Error::LimitExceeded(_))));
+}
