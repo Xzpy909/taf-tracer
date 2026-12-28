@@ -242,3 +242,22 @@ fn format_stays_the_same() {
         check(&Archive::open(&path).unwrap(), &files);
     }
 }
+
+/// The same for archives with a password. These are different each time they are made.
+#[test]
+fn encrypted_format_stays_the_same() {
+    let files = [
+        ("notes.txt".to_owned(), text(9000)),
+        ("noise".to_owned(), noise(300)),
+    ];
+    let password = Password::from("Whiplash Größe");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/encrypted.taf");
+    if std::env::var_os("TAF_WRITE_DATA").is_some() {
+        let options = WriteOptions::default().password(password.clone());
+        fs::write(&path, pack(&files, &options)).unwrap();
+    }
+    let archive = Archive::open_with_password(&path, &password, Limits::default()).unwrap();
+    assert!(archive.is_encrypted());
+    check(&archive, &files);
+    assert!(matches!(Archive::open(&path), Err(Error::PasswordNeeded)));
+}

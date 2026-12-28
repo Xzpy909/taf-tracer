@@ -19,6 +19,7 @@ taf list album.taf
 taf test album.taf
 taf extract album.taf -o copy               unpack everything to the folder `copy`
 taf extract album.taf Moonforge/notes.txt   unpack one file
+taf create -e album.taf Moonforge           protect it with a password
 ```
  
 ## The library
@@ -40,7 +41,8 @@ let report = archive.extract("copy", &ExtractOptions::default())?;
 // `report.skipped` has what was left out because it was not safe.
 ```
 
-`cargo doc --open` shows the rest. The library needs Rust 1.88, and no other libraries.
+`cargo doc --open` shows the rest. The library needs Rust 1.88. It only uses
+other libraries for passwords, see below.
  
 ## Profiles
  
@@ -79,7 +81,27 @@ with more data. `-b` makes these blocks smaller.
 - Files cannot be written outside the folder that you unpack to, whatever names or links the archive
   contains. Limits on the unpacked size protect against small archives that grow enormously.
  
-There is no encryption yet, and files cannot be added to an archive that exists.
+- Archives can have a password, which hides the names of the files too.
+ 
+Files cannot be added to an archive that exists.
+ 
+## Passwords
+ 
+`taf create -e` asks for a password, and then all other commands ask for it too. In scripts,
+`--password-file` reads it from a file. There is no option for the password itself, because it
+would stay in the history of the shell. The library has `WriteOptions::password` and
+`Archive::open_with_password`.
+ 
+- **Without the password, the files are lost.** Nobody can recover them, so keep it somewhere safe.
+- The contents, names, sizes and dates of the files are hidden. What can still be seen is that the
+  archive has a password, how large it is, and roughly how long the list of files is.
+- Every change of the data is noticed, not only accidental damage.
+- The data is encrypted with AES-256-GCM. Argon2id makes the key from the password, with 256 MiB of
+  memory, which makes it slow to try many passwords. It also means that opening such an archive
+  needs this much memory. A long password is still much better than a short one.
+ 
+The encryption comes from the libraries of the [RustCrypto](https://github.com/RustCrypto) project.
+`src/crypt.rs` has the details.
  
 ## The format
  

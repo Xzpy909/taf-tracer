@@ -1,8 +1,9 @@
 use crate::codec::{self, Method};
+use crate::crypt::{self, Cipher, LOCK, Password, TAG, Use};
 use crate::entry::Entry;
 use crate::error::{Error, Result, corrupt};
 use crate::hash::hash;
-use crate::index::{self, Block, FOOTER, Footer, HEADER};
+use crate::index::{self, Block, FOOTER, Footer, HEADER, Packing};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -75,6 +76,7 @@ struct Shared {
     len: u64,
     limits: Limits,
     threads: usize,
+    cipher: Option<Cipher>,
     blocks: Vec<Place>,
     entries: Vec<Entry>,
     /// Where the data of each entry starts in the data of all files.
@@ -136,36 +138,92 @@ impl Archive {
         Self::from_reader(File::open(path)?, limits)
     }
 
+    /// Opens an archive that may be encrypted. If it is not, the password is not used, and
+    /// [`is_encrypted`](Self::is_encrypted) returns false.
+    ///
+    /// The other functions give [`Error::PasswordNeeded`] for encrypted archives.
+    ///
+    /// ```no_run
+    /// # fn main() -> taf_tracer::Result<()> {
+    /// use taf_tracer::{Archive, Limits, Password};
+    ///
+    /// let password = Password::from("a long sentence that only I know");
+    /// let archive = Archive::open_with_password("album.taf", &password, Limits::default())?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn open_with_password(
+        path: impl AsRef<Path>,
+        password: &Password,
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::from_reader_with_password(File::open(path)?, password, limits)
+    }
+
     /// Opens an archive from anything that can be read, such as an [`io::Cursor`]. The archive
     /// must be all there is, wherever the position of the reader is.
-    pub fn from_reader(
+    pub fn from_reader(reader: impl Read + Seek + Send + 'static, limits: Limits) -> Result<Self> {
+        Self::new(reader, None, limits)
+    }
+
+    /// Like [`from_reader`](Self::from_reader), but for an archive that may be encrypted.
+    pub fn from_reader_with_password(
+        reader: impl Read + Seek + Send + 'static,
+        password: &Password,
+        limits: Limits,
+    ) -> Result<Self> {
+        Self::new(reader, Some(password), limits)
+    }
+
+    fn new(
         mut reader: impl Read + Seek + Send + 'static,
+        password: Option<&Password>,
         limits: Limits,
     ) -> Result<Self> {
         let len = reader.seek(SeekFrom::End(0))?;
         let header = read_vec(&mut reader, 0, len.min(HEADER as u64))?;
-        index::check_header(&header)?;
-        let (Some(header), Some(end)) = (
-            header.first_chunk(),
-            len.checked_sub(FOOTER as u64)
-                .filter(|e| *e >= HEADER as u64),
-        ) else {
-            return Err(crate::error::EARLY_END);
-        };
+        let is_encrypted = index::check_header(&header)?;
+        let head_len = (HEADER + if is_encrypted { LOCK } else { 0 }) as u64;
+        let end = len
+            .checked_sub(FOOTER as u64)
+            .filter(|e| *e >= head_len)
+            .ok_or(crate::error::EARLY_END)?;
+        let head = read_vec(&mut reader, 0, head_len)?;
         let footer = read_vec(&mut reader, end, FOOTER as u64)?;
         let footer = footer.first_chunk().ok_or(crate::error::EARLY_END)?;
-        let footer = Footer::from_bytes(header, footer)?;
+        let footer = Footer::from_bytes(&head, is_encrypted, footer)?;
         if footer.start.checked_add(footer.packed) != Some(end) {
             return corrupt("the index is not where it should be");
         }
-        if footer.size > limits.max_memory.min(limits.budget(len)).min(1 << 31) {
+        // This comes after the checksum of the footer, so that damage does not look like a wrong
+        // password.
+        let mut cipher = None;
+        if is_encrypted {
+            let password = password.ok_or(Error::PasswordNeeded)?;
+            let (header, lock) = head.split_at(HEADER);
+            let lock = lock.first_chunk().ok_or(crate::error::EARLY_END)?;
+            cipher = Some(crypt::unlock(header, lock, password, limits.max_memory)?);
+        }
+        let mut packed = read_vec(&mut reader, footer.start, footer.packed)?;
+        let packing = match (&cipher, footer.packing) {
+            (None, Some(p)) => p,
+            (Some(c), _) => {
+                c.open(Use::Index, &mut packed)?;
+                let start = packed.first_chunk().ok_or(crate::error::EARLY_END)?;
+                let packing = Packing::from_bytes(start)?;
+                packed.drain(..Packing::BYTES);
+                packing
+            }
+            (None, None) => return corrupt("the index is missing"),
+        };
+        if packing.size > limits.max_memory.min(limits.budget(len)).min(1 << 31) {
             return Err(Error::LimitExceeded("the index is too large"));
         }
-        let packed = read_vec(&mut reader, footer.start, footer.packed)?;
-        let data = unpack(footer.method, packed, footer.size, None, footer.hash)?;
+        let data = unpack(packing.method, packed, packing.size, None, packing.hash)?;
         let (blocks, entries) = index::read(&data, limits.max_memory)?;
 
-        let mut packed_start = HEADER as u64;
+        let tag = if is_encrypted { TAG as u64 } else { 0 };
+        let mut packed_start = head_len;
         let mut start = 0u64;
         let blocks: Vec<_> = blocks
             .into_iter()
@@ -175,7 +233,9 @@ impl Archive {
                     start,
                     block,
                 };
-                packed_start = packed_start.saturating_add(place.block.packed);
+                packed_start = packed_start
+                    .saturating_add(place.block.packed)
+                    .saturating_add(tag);
                 start = start.saturating_add(place.block.size);
                 place
             })
@@ -200,6 +260,7 @@ impl Archive {
                 file: Mutex::new(Box::new(reader)),
                 len,
                 limits,
+                cipher,
                 threads: thread::available_parallelism().map_or(1, |n| n.get()),
                 blocks,
                 entries,
@@ -219,6 +280,11 @@ impl Archive {
     /// All entries, in the order that they have in the archive.
     pub fn entries(&self) -> &[Entry] {
         &self.shared.entries
+    }
+
+    /// Whether the archive has a password.
+    pub fn is_encrypted(&self) -> bool {
+        self.shared.cipher.is_some()
     }
 
     /// The size of the archive itself, in bytes.
@@ -312,14 +378,18 @@ impl Walk {
             .budget
             .checked_sub(place.block.size)
             .ok_or(Error::LimitExceeded("the archive unpacks to too much data"))?;
-        let packed = read_vec(
+        let tag = if self.shared.cipher.is_some() { TAG } else { 0 };
+        let mut packed = read_vec(
             &mut *self.shared.file(),
             place.packed_start,
-            place.block.packed,
+            place.block.packed + tag as u64,
         )?;
         let shared = self.shared.clone();
         let job = move || {
             let b = &shared.blocks[index].block;
+            if let Some(c) = &shared.cipher {
+                c.open(Use::Block(index as u64), &mut packed)?;
+            }
             unpack(b.method, packed, b.size, Some(b), b.hash)
         };
         self.ahead

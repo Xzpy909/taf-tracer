@@ -22,6 +22,15 @@
 //! The data of all files, one after the other, is cut into blocks. Each block is packed on its
 //! own. The index says how, and lists the entries. As it comes last, an archive can be written
 //! from the start to the end without going back.
+//!
+//! Archives with a password have another version, and these differences:
+//!
+//! - After the header comes the lock, which `src/crypt.rs` explains. The checksum in the footer
+//!   includes it.
+//! - Each packed block is encrypted, and so has 16 bytes more than the index says.
+//! - The index is encrypted too. Before its packed data come the last three things that the footer
+//!   has otherwise: its size, its checksum and how it is packed. In the footer they are 0, because
+//!   they would say something about the files.
 
 use crate::codec::Method;
 use crate::entry::{Entry, EntryKind};
@@ -33,9 +42,10 @@ use std::time::{Duration, SystemTime};
 /// Like in PNG files, this notices programs that change line ends or cut off the highest bit.
 const MAGIC: [u8; 8] = [0xF4, b'T', b'A', b'F', b'\r', b'\n', 0x1A, b'\n'];
 
-/// The version of the format that this library writes. Until the first stable release, it only
-/// reads this one.
-pub(crate) const VERSION: u16 = 1;
+/// The versions of the format that this library writes, without and with a password. Until the
+/// first stable release, it only reads these.
+const VERSION: u16 = 1;
+pub(crate) const ENCRYPTED_VERSION: u16 = 2;
 
 pub(crate) const HEADER: usize = 16;
 pub(crate) const FOOTER: usize = 40;
@@ -45,20 +55,56 @@ pub(crate) const MAX_BLOCK: u64 = 1 << 30;
 /// About how much memory an entry needs.
 const ENTRY_MEMORY: u64 = 256;
 
-pub(crate) fn header() -> [u8; HEADER] {
+pub(crate) fn header(is_encrypted: bool) -> [u8; HEADER] {
+    let version = if is_encrypted {
+        ENCRYPTED_VERSION
+    } else {
+        VERSION
+    };
     let mut h = [0; HEADER];
     h[..8].copy_from_slice(&MAGIC);
-    h[8..10].copy_from_slice(&VERSION.to_le_bytes());
+    h[8..10].copy_from_slice(&version.to_le_bytes());
     h
 }
 
-pub(crate) fn check_header(h: &[u8]) -> Result<()> {
+/// Returns whether the archive is encrypted.
+pub(crate) fn check_header(h: &[u8]) -> Result<bool> {
     if h.len() < HEADER || h[..8] != MAGIC {
         return Err(Error::NotAnArchive);
     }
     match u16::from_le_bytes([h[8], h[9]]) {
-        VERSION => Ok(()),
+        VERSION => Ok(false),
+        ENCRYPTED_VERSION => Ok(true),
         v => Err(Error::Version(v)),
+    }
+}
+
+/// How the index is packed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Packing {
+    pub(crate) size: u64,
+    pub(crate) hash: u64,
+    pub(crate) method: Method,
+}
+
+impl Packing {
+    pub(crate) const BYTES: usize = 17;
+
+    pub(crate) fn to_bytes(self) -> [u8; Self::BYTES] {
+        let mut b = [0; Self::BYTES];
+        b[..8].copy_from_slice(&self.size.to_le_bytes());
+        b[8..16].copy_from_slice(&self.hash.to_le_bytes());
+        b[16] = self.method as u8;
+        b
+    }
+
+    pub(crate) fn from_bytes(b: &[u8; Self::BYTES]) -> Result<Self> {
+        let n = |i| u64::from_le_bytes(b.as_chunks::<8>().0[i]);
+        Ok(Packing {
+            size: n(0),
+            hash: n(1),
+            method: Method::from_number(b[16])?,
+        })
     }
 }
 
@@ -67,40 +113,50 @@ pub(crate) fn check_header(h: &[u8]) -> Result<()> {
 pub(crate) struct Footer {
     pub(crate) start: u64,
     pub(crate) packed: u64,
-    pub(crate) size: u64,
-    pub(crate) hash: u64,
-    pub(crate) method: Method,
+    /// This is missing if the index is encrypted.
+    pub(crate) packing: Option<Packing>,
 }
 
-fn footer_check(header: &[u8; HEADER], footer: &[u8; FOOTER]) -> [u8; 4] {
-    let all = [&header[..], &footer[..FOOTER - 4]].concat();
+/// `head` is the header, and the lock if there is one.
+fn footer_check(head: &[u8], footer: &[u8; FOOTER]) -> [u8; 4] {
+    let all = [head, &footer[..FOOTER - 4]].concat();
     (hash(&all) as u32).to_le_bytes()
 }
 
 impl Footer {
-    pub(crate) fn to_bytes(self) -> [u8; FOOTER] {
+    pub(crate) fn to_bytes(self, head: &[u8]) -> [u8; FOOTER] {
         let mut f = [0; FOOTER];
-        let numbers = [self.start, self.packed, self.size, self.hash];
-        for (to, n) in f.as_chunks_mut::<8>().0.iter_mut().zip(numbers) {
-            *to = n.to_le_bytes();
+        f[..8].copy_from_slice(&self.start.to_le_bytes());
+        f[8..16].copy_from_slice(&self.packed.to_le_bytes());
+        if let Some(p) = self.packing {
+            f[16..16 + Packing::BYTES].copy_from_slice(&p.to_bytes());
         }
-        f[32] = self.method as u8;
-        let check = footer_check(&header(), &f);
+        let check = footer_check(head, &f);
         f[FOOTER - 4..].copy_from_slice(&check);
         f
     }
 
-    pub(crate) fn from_bytes(header: &[u8; HEADER], f: &[u8; FOOTER]) -> Result<Self> {
-        if f[FOOTER - 4..] != footer_check(header, f) {
+    pub(crate) fn from_bytes(head: &[u8], is_encrypted: bool, f: &[u8; FOOTER]) -> Result<Self> {
+        if f[FOOTER - 4..] != footer_check(head, f) {
             return corrupt("its end is missing or damaged");
         }
+        // What is not in use now can get a meaning in a later version.
+        let unused = 16 + if is_encrypted { 0 } else { Packing::BYTES };
+        let is_unused = |b: &[u8]| b.iter().all(|b| *b == 0);
+        if !is_unused(&head[10..HEADER]) || !is_unused(&f[unused..FOOTER - 4]) {
+            return corrupt("it has unknown settings");
+        }
         let n = |i| u64::from_le_bytes(f.as_chunks::<8>().0[i]);
+        let mut packing = [0; Packing::BYTES];
+        packing.copy_from_slice(&f[16..16 + Packing::BYTES]);
         Ok(Footer {
             start: n(0),
             packed: n(1),
-            size: n(2),
-            hash: n(3),
-            method: Method::from_number(f[32])?,
+            packing: if is_encrypted {
+                None
+            } else {
+                Some(Packing::from_bytes(&packing)?)
+            },
         })
     }
 }
@@ -116,6 +172,7 @@ pub(crate) struct Part {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Block {
     pub(crate) method: Method,
+    /// The size of the packed data, before it is encrypted.
     pub(crate) packed: u64,
     pub(crate) size: u64,
     /// The checksum of the unpacked data.

@@ -17,6 +17,10 @@ pub enum Error {
     Corrupt(&'static str),
     /// The data was unpacked, but its checksum is not the one stored in the archive.
     Checksum,
+    /// The archive is encrypted, and no password was given.
+    PasswordNeeded,
+    /// The password is not the one of the archive.
+    WrongPassword,
     /// Unpacking would exceed one of the [`Limits`](crate::Limits).
     LimitExceeded(&'static str),
     /// The caller asked for something impossible, such as an entry with an invalid name.
@@ -28,7 +32,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => e.fmt(f),
             Error::NotAnArchive => f.write_str("not a TAF archive"),
-            Error::Version(v) if *v > crate::index::VERSION => write!(
+            Error::Version(v) if *v > crate::index::ENCRYPTED_VERSION => write!(
                 f,
                 "the archive has version {v} of the format, which is too new for this program"
             ),
@@ -39,6 +43,8 @@ impl fmt::Display for Error {
             ),
             Error::Corrupt(what) => write!(f, "the archive is damaged: {what}"),
             Error::Checksum => f.write_str("the archive is damaged: wrong checksum"),
+            Error::PasswordNeeded => f.write_str("the archive needs a password"),
+            Error::WrongPassword => f.write_str("the password is wrong"),
             Error::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
             Error::InvalidInput(what) => f.write_str(what),
         }

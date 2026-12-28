@@ -6,7 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 use taf_tracer::{
-    Archive, ArchiveWriter, EntryKind, ExtractOptions, Limits, Profile, WriteOptions,
+    Archive, ArchiveWriter, EntryKind, Error, ExtractOptions, Limits, Password, Profile,
+    WriteOptions,
 };
 
 const HELP: &str = "\
@@ -28,6 +29,8 @@ Options for create:
                            small     more time and memory
                            smallest  experimental, and very slow, also to unpack
   -b, --block <MiB>      How much data to pack together
+  -e, --encrypt          Protect the archive with a password, which this asks for. Without the
+                         password, nothing in the archive can be recovered.
   -f, --force            Replace the archive if it exists
 
 Options for extract:
@@ -36,6 +39,9 @@ Options for extract:
 
 For all commands:
   -t, --threads <count>  How many blocks to work on at the same time
+      --password-file <file>
+                         Read the password from a file instead of asking for it, for scripts.
+                         With create, this encrypts the archive too.
       --no-limits        For your own archives, if they unpack to more than 2000 times their size
 ";
 
@@ -48,6 +54,8 @@ struct Args {
     block: Option<u64>,
     threads: Option<usize>,
     output: Option<PathBuf>,
+    encrypt: bool,
+    password_file: Option<PathBuf>,
     force: bool,
     no_limits: bool,
 }
@@ -72,6 +80,8 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, Failure> {
             "-b" | "--block" => out.block = Some(value()?.parse()?),
             "-t" | "--threads" => out.threads = Some(value()?.parse()?),
             "-o" | "--output" => out.output = Some(value()?.into()),
+            "-e" | "--encrypt" => out.encrypt = true,
+            "--password-file" => out.password_file = Some(value()?.into()),
             "-f" | "--force" => out.force = true,
             "--no-limits" => out.no_limits = true,
             "-h" | "--help" => out.words = vec!["help".into()],
@@ -120,6 +130,46 @@ fn name(path: &Path) -> Result<String, Failure> {
     })
 }
 
+/// Asks for a password, without showing it.
+fn ask(question: &str) -> Result<Password, Failure> {
+    let password = rpassword::prompt_password(question).map_err(|e| {
+        format!("cannot ask for the password: {e}. --password-file reads it from a file.")
+    })?;
+    Ok(password.into())
+}
+
+/// The password is all of the file, except for the end of the line that most editors add.
+fn read_password(path: &Path) -> Result<Password, Failure> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Some editors on Windows put this at the start.
+    let line = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if line.contains(['\n', '\r']) {
+        return Err(format!("{} has more than one line", path.display()).into());
+    }
+    Ok(line.into())
+}
+
+/// The password for a new archive, if it should have one.
+fn new_password(args: &Args) -> Result<Option<Password>, Failure> {
+    let password = match &args.password_file {
+        Some(path) => read_password(path)?,
+        None if args.encrypt => {
+            let password = ask("Password for the new archive: ")?;
+            if !password.is_empty() && ask("The same again: ")? != password {
+                return Err("the passwords are not the same".into());
+            }
+            password
+        }
+        None => return Ok(None),
+    };
+    if password.is_empty() {
+        return Err("the password is empty".into());
+    }
+    Ok(Some(password))
+}
+
 /// Returns whether everything was added.
 fn create(args: &Args, archive: &str, files: &[String]) -> Result<bool, Failure> {
     if files.is_empty() {
@@ -134,6 +184,7 @@ fn create(args: &Args, archive: &str, files: &[String]) -> Result<bool, Failure>
         .into());
     }
     let mut options = WriteOptions::default().profile(args.profile);
+    options.password = new_password(args)?;
     options.threads = args.threads;
     options.block_size = args.block.map(|b| b.saturating_mul(1 << 20));
     // Only a complete archive gets the right name.
@@ -201,11 +252,23 @@ fn open(args: &Args, archive: &str) -> Result<Archive, Failure> {
     } else {
         Limits::default()
     };
-    let mut archive = Archive::open_with(archive, limits).map_err(|e| format!("{archive}: {e}"))?;
-    if let Some(n) = args.threads {
-        archive.set_threads(n);
+    let failed = |e: Error| format!("{archive}: {e}");
+    let with = |p: &Password| Archive::open_with_password(archive, p, limits.clone());
+    let mut opened = match &args.password_file {
+        Some(path) => with(&read_password(path)?),
+        None => match Archive::open_with(archive, limits.clone()) {
+            Err(Error::PasswordNeeded) => with(&ask(&format!("Password for {archive}: "))?),
+            other => other,
+        },
     }
-    Ok(archive)
+    .map_err(failed)?;
+    if args.password_file.is_some() && !opened.is_encrypted() {
+        eprintln!("{archive} is not encrypted, so the password was not needed");
+    }
+    if let Some(n) = args.threads {
+        opened.set_threads(n);
+    }
+    Ok(opened)
 }
 
 fn extract(args: &Args, archive: &str, wanted: &[String]) -> Result<bool, Failure> {
@@ -268,9 +331,14 @@ fn list(args: &Args, archive: &str) -> Result<bool, Failure> {
     }
     writeln!(
         out,
-        "{count} files, {}, packed to {}",
+        "{count} files, {}, packed to {}{}",
         size(bytes),
-        size(archive.packed_size())
+        size(archive.packed_size()),
+        if archive.is_encrypted() {
+            ", encrypted"
+        } else {
+            ""
+        }
     )?;
     out.flush()?;
     Ok(true)

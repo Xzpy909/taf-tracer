@@ -28,6 +28,9 @@
 //! # }
 //! ```
 //!
+//! [`WriteOptions::password`] encrypts an archive, with the names of its files, and
+//! [`Archive::open_with_password`] opens it.
+//!
 //! Archives can come from strangers, so no part of them is trusted: damaged ones give an
 //! [`Error`], and [`Limits`] protect against small archives that unpack to enormous files.
 //!
@@ -38,6 +41,7 @@
 
 mod archive;
 mod codec;
+mod crypt;
 mod entry;
 mod error;
 mod extract;
@@ -50,6 +54,7 @@ mod tree;
 mod writer;
 
 pub use archive::{Archive, Limits, Walk};
+pub use crypt::Password;
 pub use entry::{Entry, EntryKind};
 pub use error::{Error, Result};
 pub use extract::{ExtractOptions, ExtractReport};
