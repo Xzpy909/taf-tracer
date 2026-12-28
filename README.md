@@ -51,7 +51,8 @@ let report = archive.extract("copy", &ExtractOptions::default())?;
 ```
 
 `cargo doc --open` shows the rest. The library needs Rust 1.88. It only uses
-other libraries for passwords, recovery data and finding files that are the same, see below.
+other libraries for passwords, recovery data and finding files that are the same, see below, and
+[extract-tracer](https://github.com/Xzpy909/extract-tracer) to write files when unpacking.
  
 ## Profiles
  
@@ -108,6 +109,8 @@ cargo bench -- --help          the other options
 - Archives larger than the memory of the computer.
 - Files cannot be written outside the folder that you unpack to, whatever names or links the archive
   contains. Limits on the unpacked size protect against small archives that grow enormously.
+- Files that exist are only replaced when the new ones are complete. A program can decide for each of
+  them, go on after a damaged file, show the progress, and stop.
  
 - Archives can have a password, which hides the names of the files too.
 - Archives can have recovery data, which repairs them after some of the file was damaged.

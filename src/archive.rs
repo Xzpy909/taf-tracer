@@ -519,19 +519,6 @@ impl Walk {
         let end = (self.end - start).min(data.len() as u64) as usize;
         Ok(&data[(self.pos - start) as usize..end])
     }
-
-    /// Calls `f` with all data of the current entry that was not read yet, in pieces.
-    pub(crate) fn for_each(&mut self, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        loop {
-            let data = self.available()?;
-            if data.is_empty() {
-                return Ok(());
-            }
-            let n = data.len() as u64;
-            f(data)?;
-            self.pos += n;
-        }
-    }
 }
 
 impl Read for Walk {

@@ -194,6 +194,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "extract-tracer"
+version = "0.1.0"
+source = "git+https://github.com/Xzpy909/extract-tracer#c22632bdfc6dac252ad0700e6a2c9b1afe0438be"
+
+[[package]]
 name = "fixedbitset"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -353,6 +358,7 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "blake2",
+ "extract-tracer",
  "getrandom",
  "reed-solomon-simd",
  "rpassword",
