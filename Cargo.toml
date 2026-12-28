@@ -1,0 +1,30 @@
+[package]
+name = "taf-tracer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Reads and writes the Tracer Archive Format (.taf)"
+repository = "https://github.com/Xzpy909/taf-tracer"
+readme = "README.md"
+publish = false
+
+[lib]
+name = "taf_tracer"
+
+[[bin]]
+name = "taf"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+debug = 1
+
+# Packing is far too slow without optimization to test it on anything of a useful size.
+# Overflow checks and debug assertions stay on.
+[profile.test]
+opt-level = 2
