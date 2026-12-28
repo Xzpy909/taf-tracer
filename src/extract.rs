@@ -75,17 +75,7 @@ impl Archive {
     ) -> Result<ExtractReport> {
         let folder = folder.as_ref();
         fs::create_dir_all(folder)?;
-        let mut x = Extractor {
-            folder: folder.to_owned(),
-            overwrite: options.overwrite,
-            report: ExtractReport::default(),
-            folders: HashSet::new(),
-            written: HashSet::new(),
-            links: HashMap::new(),
-            folder_details: Vec::new(),
-            pending: Vec::new(),
-            pending_size: 0,
-        };
+        let mut x = Extractor::new(folder, options);
         let mut walk = self.walk();
         while let Some(entry) = walk.next_entry() {
             if wanted(entry) {
@@ -105,6 +95,10 @@ struct Extractor {
     folders: HashSet<Vec<String>>,
     /// What was written so far. Later entries with the same path replace it.
     written: HashSet<Vec<String>>,
+    /// The first spelling of each path that is there now, by its `folded` form.
+    spellings: HashMap<Vec<String>, Vec<String>>,
+    /// Makes a link. Tests replace it, as not every system can refuse to.
+    symlink: fn(&str, &Path) -> io::Result<()>,
     /// Links to make at the end.
     links: HashMap<Vec<String>, Entry>,
     /// Folders whose details can only be set when nothing more is written to them.
@@ -125,6 +119,16 @@ fn parts(path: &str, windows: bool) -> Option<Vec<String>> {
         parts.push(part.to_owned());
     }
     Some(parts)
+}
+
+/// Paths that can be the same on Windows and macOS have the same result here. Some others do too,
+/// so this only says what to look at more closely.
+fn folded(parts: &[String]) -> Vec<String> {
+    let fold = |c: char| c.to_uppercase().flat_map(char::to_lowercase);
+    parts
+        .iter()
+        .map(|p| p.chars().flat_map(fold).collect())
+        .collect()
 }
 
 fn is_windows_name(name: &str) -> bool {
@@ -200,7 +204,32 @@ fn already_exists(path: &Path) -> Error {
     ))
 }
 
+/// What is at a path.
+enum Place {
+    Free(PathBuf),
+    /// Something that may be replaced.
+    Replace(PathBuf),
+    /// Another entry of this archive, which must stay.
+    Taken,
+}
+
 impl Extractor {
+    fn new(folder: &Path, options: &ExtractOptions) -> Self {
+        Extractor {
+            folder: folder.to_owned(),
+            overwrite: options.overwrite,
+            report: ExtractReport::default(),
+            folders: HashSet::new(),
+            written: HashSet::new(),
+            spellings: HashMap::new(),
+            symlink,
+            links: HashMap::new(),
+            folder_details: Vec::new(),
+            pending: Vec::new(),
+            pending_size: 0,
+        }
+    }
+
     fn skip(&mut self, entry: &Entry, reason: SkipReason) {
         self.report.skipped.push((entry.path.clone(), reason));
     }
@@ -211,37 +240,70 @@ impl Extractor {
         path
     }
 
-    /// Makes a folder and those above it. Returns false if one of them is a link.
-    fn make_folder(&mut self, parts: &[String]) -> Result<bool> {
+    /// Whether another entry was written to the same place, because the system does not tell upper
+    /// and lower case apart. The file system decides that, and on Windows even each folder.
+    fn is_taken(&self, parts: &[String]) -> Result<bool> {
+        let Some(other) = self.spellings.get(&folded(parts)) else {
+            return Ok(false);
+        };
+        // Below the first difference, both are in the same place if they are there.
+        let Some(n) = parts.iter().zip(other).position(|(a, b)| a != b) else {
+            return Ok(false);
+        };
+        // If these are two different things, the folder has both names.
+        let (mut has_this, mut has_other) = (false, false);
+        for item in fs::read_dir(self.path(&parts[..n]))? {
+            let name = item?.file_name();
+            has_this |= name == parts[n].as_str();
+            has_other |= name == other[n].as_str();
+        }
+        Ok(!(has_this && has_other))
+    }
+
+    fn remember(&mut self, parts: &[String]) {
+        self.spellings
+            .entry(folded(parts))
+            .or_insert_with(|| parts.to_vec());
+    }
+
+    /// Makes a folder and those above it. Returns why that is not possible, if it is not safe or
+    /// another entry is in the way.
+    fn make_folder(&mut self, parts: &[String]) -> Result<Option<SkipReason>> {
         for n in 1..=parts.len() {
             if self.folders.contains(&parts[..n]) {
                 continue;
             }
+            // A file with this name in another spelling may not be on the disk yet.
+            if self.spellings.contains_key(&folded(&parts[..n])) {
+                self.write_pending()?;
+            }
             let path = self.path(&parts[..n]);
             match fs::symlink_metadata(&path) {
                 Ok(m) if m.is_dir() => {}
-                Ok(m) if m.is_symlink() => return Ok(false),
+                Ok(m) if m.is_symlink() => return Ok(Some(SkipReason::UnsafePath)),
+                Ok(_) if self.is_taken(&parts[..n])? => return Ok(Some(SkipReason::NameTaken)),
                 Ok(_) => return Err(already_exists(&path)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&path)?,
                 Err(e) => return Err(e.into()),
             }
             self.folders.insert(parts[..n].to_vec());
+            self.remember(&parts[..n]);
         }
-        Ok(true)
+        Ok(None)
     }
 
-    /// Makes sure that nothing is at a path, if what is there may be replaced.
-    fn make_room(&mut self, parts: &[String]) -> Result<PathBuf> {
-        if self.written.contains(parts) {
+    /// Looks at what is at a path where something will be written.
+    fn look(&mut self, parts: &[String]) -> Result<Place> {
+        if self.spellings.contains_key(&folded(parts)) {
             self.write_pending()?;
         }
         let path = self.path(parts);
         match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Place::Free(path)),
             Err(e) => Err(e.into()),
+            Ok(_) if !self.written.contains(parts) && self.is_taken(parts)? => Ok(Place::Taken),
             Ok(m) if !m.is_dir() && (self.overwrite || self.written.contains(parts)) => {
-                fs::remove_file(&path)?;
-                Ok(path)
+                Ok(Place::Replace(path))
             }
             Ok(_) => Err(already_exists(&path)),
         }
@@ -259,12 +321,12 @@ impl Extractor {
             }
             return Ok(());
         };
-        let made = match entry.kind {
+        let problem = match entry.kind {
             EntryKind::Directory => self.make_folder(&parts)?,
             _ => self.make_folder(parents)?,
         };
-        if !made {
-            self.skip(entry, SkipReason::UnsafePath);
+        if let Some(reason) = problem {
+            self.skip(entry, reason);
             return Ok(());
         }
         match entry.kind {
@@ -281,7 +343,17 @@ impl Extractor {
     }
 
     fn file(&mut self, entry: &Entry, parts: Vec<String>, walk: &mut Walk) -> Result<()> {
-        let path = self.make_room(&parts)?;
+        let path = match self.look(&parts)? {
+            Place::Free(path) => path,
+            Place::Replace(path) => {
+                fs::remove_file(&path)?;
+                path
+            }
+            Place::Taken => {
+                self.skip(entry, SkipReason::NameTaken);
+                return Ok(());
+            }
+        };
         if entry.size <= SMALL {
             let mut data = Vec::with_capacity(entry.size as usize);
             walk.for_each(|d| {
@@ -300,6 +372,7 @@ impl Extractor {
         }
         self.report.files += 1;
         self.report.bytes += entry.size;
+        self.remember(&parts);
         self.written.insert(parts);
         Ok(())
     }
@@ -316,14 +389,17 @@ impl Extractor {
 
     fn finish(mut self) -> Result<ExtractReport> {
         self.write_pending()?;
-        for (parts, entry) in std::mem::take(&mut self.links) {
+        // Always in the same order, in case only one of two links can be made.
+        let mut links: Vec<_> = std::mem::take(&mut self.links).into_iter().collect();
+        links.sort_by(|a, b| a.0.cmp(&b.0));
+        for (parts, entry) in links {
             self.link(parts, &entry)?;
         }
         // Folders inside of others come later, and have to be done first.
         self.folder_details.sort_by(|a, b| b.0.cmp(&a.0));
         for (path, entry) in &self.folder_details {
             // Not all systems can open a folder.
-            if let Ok(f) = File::open(path) {
+            if let Ok(f) = open_folder(path) {
                 set_details(&f, entry)?;
             }
         }
@@ -333,16 +409,43 @@ impl Extractor {
     fn link(&mut self, parts: Vec<String>, entry: &Entry) -> Result<()> {
         let target = entry.link_target.as_deref().unwrap_or_default();
         // A folder can be there by now, because other entries are in it.
-        if self.folders.contains(&parts) || !self.make_folder(&parts[..parts.len() - 1])? {
+        if self.folders.contains(&parts) {
             self.skip(entry, SkipReason::UnsafePath);
+            return Ok(());
+        }
+        if let Some(reason) = self.make_folder(&parts[..parts.len() - 1])? {
+            self.skip(entry, reason);
             return Ok(());
         }
         if !is_safe_target(target, parts.len() - 1, cfg!(windows)) {
             self.skip(entry, SkipReason::UnsafeLink);
             return Ok(());
         }
-        let path = self.make_room(&parts)?;
-        symlink(target, &path)?;
+        // Windows only lets some users make links, and some file systems have none. That is no
+        // reason to lose the rest, or a file that the link should replace. So that one goes last.
+        let made = match self.look(&parts)? {
+            Place::Free(path) => (self.symlink)(target, &path).is_ok(),
+            Place::Replace(path) => {
+                let mut new = path.clone().into_os_string();
+                new.push(".link");
+                let new = PathBuf::from(new);
+                let made = (self.symlink)(target, &new).is_ok();
+                if made {
+                    fs::remove_file(&path)?;
+                    fs::rename(&new, &path)?;
+                }
+                made
+            }
+            Place::Taken => {
+                self.skip(entry, SkipReason::NameTaken);
+                return Ok(());
+            }
+        };
+        if !made {
+            self.skip(entry, SkipReason::LinkRefused);
+            return Ok(());
+        }
+        self.remember(&parts);
         self.written.insert(parts);
         Ok(())
     }
@@ -363,6 +466,24 @@ fn write_file(
         let _ = fs::remove_file(path);
     }
     result
+}
+
+/// Opens a folder to set its details.
+#[cfg(not(windows))]
+fn open_folder(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+/// Windows only opens folders with this flag, and only changes their time with this access.
+#[cfg(windows)]
+fn open_folder(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
 }
 
 /// Sets the time and the permissions.
@@ -543,5 +664,79 @@ mod tests {
                 .is_err()
         );
         folder.check();
+    }
+
+    /// Whether the folder for tests tells upper and lower case apart, as on Linux.
+    fn has_case(folder: &Folder) -> bool {
+        !folder.0.join("SECRET").exists()
+    }
+
+    #[test]
+    fn names_that_differ_in_case() {
+        let entries = || {
+            vec![
+                file("Readme", 1),
+                file("README", 1),
+                file("Sub/x", 1),
+                file("sub/X", 1),
+                file("readme/y", 1),
+                link("sub/x", "z"),
+                link("ReadMe", "Sub"),
+            ]
+        };
+        for overwrite in [false, true] {
+            let folder = Folder::new(&format!("case-{overwrite}"));
+            let out = folder.0.join("out");
+            let options = ExtractOptions::default().overwrite(overwrite);
+            let report = craft(entries(), b"12345").extract(&out, &options).unwrap();
+            folder.check();
+            assert_eq!(fs::read(out.join("Readme")).unwrap(), b"1");
+            assert_eq!(fs::read(out.join("Sub/x")).unwrap(), b"3");
+            if has_case(&folder) {
+                assert_eq!(report.files, 5);
+                assert_eq!(fs::read(out.join("README")).unwrap(), b"2");
+                continue;
+            }
+            assert_eq!(report.files, 2);
+            let skipped: Vec<_> = report.skipped.iter().map(|(p, _)| p.as_str()).collect();
+            assert_eq!(skipped, ["README", "sub/X", "readme/y", "ReadMe", "sub/x"]);
+            assert!(report.skipped.iter().all(|s| s.1 == SkipReason::NameTaken));
+        }
+    }
+
+    /// A file from before, not from the archive, is replaced if that is wanted, in any spelling.
+    #[test]
+    fn other_case_from_before() {
+        let folder = Folder::new("before");
+        let out = folder.0.join("out");
+        fs::write(out.join("NOTES"), "mine").unwrap();
+        let archive = craft(vec![file("notes", 1)], b"1");
+        let options = ExtractOptions::default();
+        assert_eq!(archive.extract(&out, &options).is_ok(), has_case(&folder));
+        let report = archive.extract(&out, &options.overwrite(true)).unwrap();
+        assert_eq!((report.files, report.skipped.len()), (1, 0));
+        assert_eq!(fs::read(out.join("notes")).unwrap(), b"1");
+    }
+
+    #[test]
+    fn links_that_are_refused() {
+        let folder = Folder::new("refused");
+        let out = folder.0.join("out");
+        fs::write(out.join("old"), "mine").unwrap();
+        let mut x = Extractor::new(&out, &ExtractOptions::default().overwrite(true));
+        x.symlink = |_, _| Err(io::ErrorKind::PermissionDenied.into());
+        let archive = craft(vec![link("a", "b"), link("old", "b"), file("b", 1)], b"1");
+        let mut walk = archive.walk();
+        while let Some(entry) = walk.next_entry() {
+            let entry = entry.clone();
+            x.entry(&entry, &mut walk).unwrap();
+        }
+        let report = x.finish().unwrap();
+        folder.check();
+        let refused = |p: &str| (p.to_owned(), SkipReason::LinkRefused);
+        assert_eq!(report.skipped, [refused("a"), refused("old")]);
+        assert_eq!(fs::read(out.join("b")).unwrap(), b"1");
+        assert_eq!(fs::read(out.join("old")).unwrap(), b"mine");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 2);
     }
 }

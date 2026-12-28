@@ -73,6 +73,18 @@ percent of the original, and the times in seconds, for packing and unpacking.
 `small` and `smallest` use one processor for each 64 MiB of data, so they only get faster than this
 with more data. `-b` makes these blocks smaller.
  
+### Measuring changes
+ 
+`cargo bench` measures the size and the speed with files that are always the same, from the
+[Silesia corpus](https://github.com/MiloszKrajewski/SilesiaCorpus). It downloads them the first
+time. To see what a change does, run it before and after:
+ 
+```text
+cargo bench -- --save before
+cargo bench -- --compare before
+cargo bench -- --help          the other options
+```
+ 
 ## What it does
  
 - Compression is lossless: every file comes out exactly as it went in.

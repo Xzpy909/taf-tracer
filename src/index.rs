@@ -445,7 +445,8 @@ mod tests {
 
     #[test]
     fn times() {
-        for (s, n) in [(0, 0), (-1, 999_999_999), (-1, 0), (5, 1)] {
+        // Windows has times in steps of 100 nanoseconds.
+        for (s, n) in [(0, 0), (-1, 999_999_900), (-1, 0), (5, 100)] {
             assert_eq!(join_time(s, n).map(split_time), Some((s, n)));
         }
     }

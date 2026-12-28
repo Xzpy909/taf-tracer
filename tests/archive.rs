@@ -203,6 +203,8 @@ fn folders() {
         assert_eq!(time(&from), time(&to));
     }
     assert!(to.join("nothing here").is_dir());
+    let time = |f: &std::path::Path| fs::metadata(f.join("deep")).unwrap().modified().unwrap();
+    assert_eq!(time(&from), time(&to));
     #[cfg(unix)]
     assert_eq!(
         fs::read_link(to.join("deep/link")).unwrap().to_str(),
