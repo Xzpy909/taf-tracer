@@ -196,7 +196,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "extract-tracer"
 version = "0.1.0"
-source = "git+https://github.com/Xzpy909/extract-tracer#074c79f59ae37e69230cd258f55499fb21a86fb6"
+source = "git+https://github.com/Xzpy909/extract-tracer?branch=claude%2Fsafe-extraction#074c79f59ae37e69230cd258f55499fb21a86fb6"
 
 [[package]]
 name = "fixedbitset"
