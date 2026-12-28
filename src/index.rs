@@ -23,7 +23,8 @@
 //! | 4 bytes | the lower half of the checksum of the header and the footer up to here |
 //!
 //! The data of all files, one after the other, is cut into blocks. Each block is packed on its
-//! own. The index says how, and lists the entries. As it comes last, an archive can be written
+//! own. A JPEG picture can have a block of its own, which `src/codec/jpeg.rs` explains. The index
+//! says how each block is packed, and lists the entries. As it comes last, an archive can be written
 //! from the start to the end without going back.
 //!
 //! A file with the same data as another one is a copy. It comes right after that file, or after
@@ -55,11 +56,8 @@ const MAGIC: [u8; 8] = [0xF4, b'T', b'A', b'F', b'\r', b'\n', 0x1A, b'\n'];
 /// get them, also those without copies, because the header is written before anything is known
 /// about the files. For encrypted archives, another version would also give away that there are
 /// copies.
-const VERSION: u16 = 3;
-const ENCRYPTED_VERSION: u16 = 4;
-/// These have no copies and no details from Windows, and are the same otherwise.
-const OLDER_VERSION: u16 = 1;
-const OLDER_ENCRYPTED_VERSION: u16 = 2;
+const VERSION: u16 = 5;
+const ENCRYPTED_VERSION: u16 = 6;
 
 /// The newest version of the format that this version of the library can read.
 ///
@@ -94,8 +92,10 @@ pub(crate) fn check_header(h: &[u8]) -> Result<bool> {
         return Err(Error::NotAnArchive);
     }
     match u16::from_le_bytes([h[8], h[9]]) {
-        OLDER_VERSION | VERSION => Ok(false),
-        OLDER_ENCRYPTED_VERSION | ENCRYPTED_VERSION => Ok(true),
+        // The versions 1 and 2 have no copies and no details from Windows, and 3 and 4 have no
+        // JPEG pictures that were packed as such. Everything else is the same.
+        1 | 3 | VERSION => Ok(false),
+        2 | 4 | ENCRYPTED_VERSION => Ok(true),
         // There never was such a version.
         0 => corrupt("its start is damaged"),
         v => Err(Error::Version(v)),

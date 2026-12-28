@@ -70,6 +70,7 @@ mod filter;
 mod hash;
 mod helpers;
 mod index;
+mod kind;
 mod parallel;
 mod recovery;
 mod same;

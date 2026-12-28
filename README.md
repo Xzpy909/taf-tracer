@@ -50,8 +50,9 @@ let report = archive.extract("copy", &ExtractOptions::default())?;
 // `report.skipped` has what was left out because it was not safe.
 ```
 
-`cargo doc --open` shows the rest. The library needs Rust 1.88. It only uses
-other libraries for passwords, recovery data and finding files that are the same, see below, and
+`cargo doc --open` shows the rest. The library needs Rust 1.99.1. It only uses
+other libraries for passwords, recovery data, JPEG pictures and finding files that are the same, see
+below, and
 [extract-tracer](https://github.com/Xzpy909/extract-tracer) to write files when unpacking.
  
 ## Profiles
@@ -95,6 +96,29 @@ cargo bench -- --save before
 cargo bench -- --compare before
 cargo bench -- --help          the other options
 ```
+ 
+## Pictures
+ 
+JPEG pictures are packed already, but not well. `normal`, `small` and `smallest` undo that and pack
+them better, which makes them about 15 to 25 % smaller. Unpacking brings back exactly the same file,
+with everything in it, and packing checks this for each picture. If something is unusual about one,
+it is packed like any other file. That happens for many progressive pictures with large empty areas.
+ 
+Each picture has a block of its own, so reading one from a large archive takes less than a tenth of a
+second for most. AVIF, HEIC, WebP, JPEG XL and MP4 files cannot get smaller, so these profiles store
+them right away, also in their own blocks.
+ 
+On the same computer as above, with sizes in percent and seconds for packing:
+ 
+| | 65 camera photos, 153 MB | | 16 gray comic pages, 28 MB | | 40 AVIF pages, 16 MB | |
+|---|---|---|---|---|---|---|
+| `normal` | 76.7 % | 8.4 | 80.5 % | 1.6 | 100.0 % | 0.05 |
+| `normal` before 0.3.0 | 99.3 % | 11.4 | 94.0 % | 2.5 | 100.0 % | 1.8 |
+| 7z `-mx5` | 99.0 % | 16 | 93.8 % | 2.1 | 100.0 % | 1.1 |
+ 
+`taf create --keep-jpeg` packs JPEG pictures like other files. The packing comes from the library
+[lepton_jpeg](https://github.com/microsoft/lepton_jpeg_rust), and `src/codec/jpeg.rs` has the
+details.
  
 ## What it does
  
@@ -171,7 +195,8 @@ What this means for your files:
 - Newer versions of the library will read all archives from older releases, starting with the first
   stable one. Until then, the format can change at any time, so do not keep your only copy of
   something in it.
-- This version also reads the archives from before it had copies and details from Windows.
+- This version also reads all archives from before it had copies, details from Windows and JPEG
+  pictures.
 - An older version of the library will give a clear error for an archive that is too new for it.
   `Error::is_too_new` tells this apart from damage, and works without the password. `NEWEST_FORMAT`
   is the newest version that the library can read.
@@ -185,10 +210,12 @@ format. `taf version` shows both. This is which release came with which version 
 | 2 | 0.2.0 | the same with a password |
 | 3 | 0.2.0 | files with the same data are stored once, and details from Windows |
 | 4 | 0.2.0 | the same with a password |
+| 5 | 0.3.0 | JPEG pictures get a packing of their own |
+| 6 | 0.3.0 | the same with a password |
 
 0.2.0 is the first numbered release. Everything before it was called 0.1.0, whatever it could read.
-It writes the versions 3 and 4, and reads all four. Recovery data does not change the version of an
-archive.
+Each release writes the newest two versions that it knows, and reads all before them too. Recovery
+data does not change the version of an archive.
  
 In short, the data of all files is cut into blocks, which are packed independently of each other.
 That is why all processors can work at the same time, and why a single file does not need the whole

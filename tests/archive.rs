@@ -395,9 +395,8 @@ fn windows_details() {
 
 /// Where the archives for the next tests are, from this version of the format and the one before.
 /// Only new ones can be written.
-fn data_files(name: &str) -> [std::path::PathBuf; 2] {
-    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-    [data.join(name), data.join("older").join(name)]
+fn data_files(name: &str) -> [std::path::PathBuf; 3] {
+    ["", "version3", "older"].map(|folder| data_folder().join(folder).join(name))
 }
 
 /// If this fails, the format has changed, and archives that exist cannot be read any more. Then
@@ -412,23 +411,24 @@ fn format_stays_the_same() {
     ];
     for profile in PROFILES {
         let name = format!("{profile:?}.taf").to_lowercase();
-        let [path, older] = data_files(&name);
+        let paths = data_files(&name);
         if std::env::var_os("TAF_WRITE_DATA").is_some() {
             fs::write(
-                &path,
+                &paths[0],
                 pack(&files, &WriteOptions::default().profile(profile)),
             )
             .unwrap();
         }
-        check(&Archive::open(&path).unwrap(), &files);
-        check(&Archive::open(&older).unwrap(), &files);
+        for path in paths {
+            check(&Archive::open(&path).unwrap(), &files);
+        }
     }
 }
 
 /// The same for copies and details of files.
 #[test]
 fn details_format_stays_the_same() {
-    let [path, _] = data_files("details.taf");
+    let [path, version3, _] = data_files("details.taf");
     let time = SystemTime::UNIX_EPOCH + Duration::new(1_000_000_000, 700);
     let options = FileOptions::default().modified(time).created(time);
     if std::env::var_os("TAF_WRITE_DATA").is_some() {
@@ -444,29 +444,31 @@ fn details_format_stays_the_same() {
         let _ = w.add_tree(folder.path(), "").unwrap();
         w.finish().unwrap();
     }
-    let archive = Archive::open(&path).unwrap();
-    let [dir, a, x, y] = archive.entries() else {
-        panic!("there should be four entries");
-    };
-    assert_eq!(
-        (dir.hidden, dir.read_only, dir.created),
-        (true, false, Some(time))
-    );
-    assert_eq!(
-        (a.hidden, a.read_only, a.created),
-        (false, true, Some(time))
-    );
-    assert_eq!(
-        (x.is_copy, x.created, y.is_copy, y.size),
-        (false, None, true, 5000)
-    );
-    let mut out = Vec::new();
-    archive
-        .read_entry(3)
-        .unwrap()
-        .read_to_end(&mut out)
-        .unwrap();
-    assert!(out == text(5000));
+    for path in [path, version3] {
+        let archive = Archive::open(path).unwrap();
+        let [dir, a, x, y] = archive.entries() else {
+            panic!("there should be four entries");
+        };
+        assert_eq!(
+            (dir.hidden, dir.read_only, dir.created),
+            (true, false, Some(time))
+        );
+        assert_eq!(
+            (a.hidden, a.read_only, a.created),
+            (false, true, Some(time))
+        );
+        assert_eq!(
+            (x.is_copy, x.created, y.is_copy, y.size),
+            (false, None, true, 5000)
+        );
+        let mut out = Vec::new();
+        archive
+            .read_entry(3)
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        assert!(out == text(5000));
+    }
 }
 
 /// The same for archives with a password. These are different each time they are made.
@@ -520,5 +522,134 @@ fn recovery_format_stays_the_same() {
         let mut file = std::io::Cursor::new(good[..own].to_vec());
         Recovery::default().percent(20).add(&mut file).unwrap();
         assert!(file.into_inner() == good);
+    }
+}
+
+/// The same for pictures. If this fails, `lepton_jpeg` has changed, see `src/codec/jpeg.rs`.
+#[test]
+fn jpeg_format_stays_the_same() {
+    let files = pictures();
+    let [path, ..] = data_files("jpeg.taf");
+    if std::env::var_os("TAF_WRITE_DATA").is_some() {
+        fs::write(&path, pack(&files, &WriteOptions::default())).unwrap();
+    }
+    check(&Archive::open(&path).unwrap(), &files);
+}
+
+/// Pictures, and files that start like one but are damaged or something else.
+fn odd_pictures() -> Vec<(String, Vec<u8>)> {
+    let mut all = pictures();
+    let color = all[0].1.clone();
+    let mut add = |name: &str, data: Vec<u8>| all.push((name.to_owned(), data));
+    add("notes.txt", text(3000));
+    add("more behind it.jpg", [&color[..], &noise(5000)].concat());
+    add("two.jpg", [&color[..], &color].concat());
+    add("cut off.jpg", color[..color.len() * 2 / 3].to_vec());
+    let mut hole = color.clone();
+    hole[color.len() / 2..][..300].fill(0);
+    add("hole.jpg", hole);
+    add("start.jpg", color[..10].to_vec());
+    add("not one.jpg", [&color[..3], &noise(20_000)].concat());
+    add(
+        "page.avif",
+        [b"\0\0\0\x20ftypavif", &noise(30_000)[..]].concat(),
+    );
+    // Only the start says that nothing makes this smaller, but it must come back anyway.
+    add(
+        "text.webp",
+        [b"RIFF\0\0\0\0WEBP", &text(200_000)[..]].concat(),
+    );
+    add("song.wav", sound(100_000));
+    all
+}
+
+#[test]
+fn pictures_come_back() {
+    let files = odd_pictures();
+    for profile in PROFILES {
+        let options = WriteOptions::default().profile(profile);
+        for options in [options.clone(), options.clone().block_size(1 << 16)] {
+            let packed = pack(&files, &options);
+            let kept = pack(&files, &options.clone().keep_jpeg(true));
+            check(&open(kept.clone()), &files);
+            match profile {
+                Profile::Stored | Profile::Fastest | Profile::Fast => assert!(packed == kept),
+                // Some of these files have the same parts, which only `kept` can use.
+                _ => assert!(packed != kept, "{profile:?}"),
+            }
+            assert!(packed == pack(&files, &options.clone().threads(1)));
+            assert!(packed == pack(&files, &options.clone().threads(7)));
+            check(&open(packed), &files);
+        }
+    }
+}
+
+#[test]
+fn pictures_get_smaller() {
+    for (name, data) in pictures() {
+        let packed = pack(&[(name.clone(), data.clone())], &WriteOptions::default());
+        assert!(
+            packed.len() < data.len() * 9 / 10,
+            "{name}: {}",
+            packed.len()
+        );
+    }
+}
+
+/// How the data arrives must not matter.
+#[test]
+fn pictures_in_pieces() {
+    let files = odd_pictures();
+    let options = WriteOptions::default().block_size(1 << 16);
+    let packed = pack(&files, &options);
+    for piece in [1, 1000, 8192, 100_000] {
+        let mut w = ArchiveWriter::new(Vec::new(), &options).unwrap();
+        for (name, data) in &files {
+            w.start_file(name, &FileOptions::default()).unwrap();
+            for d in data.chunks(piece) {
+                w.write_all(d).unwrap();
+            }
+        }
+        assert!(w.finish().unwrap() == packed, "{piece}");
+    }
+}
+
+#[test]
+fn pictures_with_password_and_copies() {
+    let folder = Folder::new("pictures");
+    let files = pictures();
+    for (name, data) in &files {
+        fs::write(folder.path().join(name), data).unwrap();
+        fs::write(folder.path().join(format!("again {name}")), data).unwrap();
+    }
+    let password = Password::from("two words");
+    let options = WriteOptions::default().password(password.clone());
+    let mut w = ArchiveWriter::new(Vec::new(), &options).unwrap();
+    assert_eq!(w.add_tree(folder.path(), "").unwrap().copies, 3);
+    let packed = Cursor::new(w.finish().unwrap());
+    let archive = Archive::from_reader_with_password(packed, &password, Limits::default()).unwrap();
+    let mut walk = archive.walk();
+    while let Some(e) = walk.next_entry() {
+        let name = e.path.trim_start_matches("again ").to_owned();
+        let mut out = Vec::new();
+        walk.read_to_end(&mut out).unwrap();
+        assert!(files.iter().any(|f| f.0 == name && f.1 == out), "{name}");
+    }
+}
+
+/// Something that starts like a picture, but is too large to be packed as one.
+#[test]
+fn huge_picture() {
+    let start = &pictures()[0].1[..100];
+    let options = WriteOptions::default();
+    for size in [(1 << 26) - 1, 1 << 26, (1 << 26) + 70_000] {
+        let mut data = start.to_vec();
+        data.resize(size, 0);
+        let files = [
+            ("before".to_owned(), text(5000)),
+            ("huge.jpg".to_owned(), data),
+            ("after".to_owned(), text(6000)),
+        ];
+        check(&open(pack(&files, &options)), &files);
     }
 }
