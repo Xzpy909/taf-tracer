@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/taf-tracer-logo-dark.svg">
+    <img src="assets/taf-tracer-logo-light.svg" alt="taf-tracer" width="480">
+  </picture>
+</p>
+
 # taf-tracer
  
 A Rust library and a command for the Tracer Archive Format (`.taf`), an archive format for storing
