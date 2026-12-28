@@ -374,11 +374,15 @@ impl Archive {
             current: None,
             is_free: false,
             ahead: VecDeque::new(),
+            is_single: false,
             running: Arc::default(),
         }
     }
 
     /// Reads the data of the entry with this number, counted from 0.
+    ///
+    /// Only the blocks with this entry are unpacked. Several threads can do this at the same time,
+    /// which is the fastest way to read some files out of many.
     pub fn read_entry(&self, index: usize) -> Result<Walk> {
         if index >= self.shared.entries.len() {
             return Err(Error::InvalidInput(format!(
@@ -388,11 +392,15 @@ impl Archive {
         let mut walk = self.walk();
         walk.next = index;
         walk.next_entry();
+        walk.is_single = true;
         Ok(walk)
     }
 }
 
 type Data = Result<Vec<u8>>;
+
+/// A block that was read, and only has to be unpacked. This can happen in any thread.
+type Job = Box<dyn FnOnce() -> Data + Send>;
 
 /// Goes over the entries of an archive. This implements [`Read`] for the data of the current
 /// entry. Data that is not read is skipped, and if possible not even unpacked.
@@ -425,6 +433,8 @@ pub struct Walk {
     /// Blocks that are being unpacked because they will be needed soon.
     ahead: VecDeque<(usize, JoinHandle<Data>)>,
     running: Arc<Running>,
+    /// Whether the current entry is most likely the only one that is needed.
+    is_single: bool,
     /// How much may still be unpacked.
     budget: u64,
 }
@@ -435,6 +445,7 @@ impl Walk {
     pub fn next_entry(&mut self) -> Option<&Entry> {
         let e = self.shared.entries.get(self.next);
         self.pos = self.end;
+        self.is_single = false;
         if let Some(e) = e {
             self.pos = self.shared.starts[self.next];
             self.end = self.pos + e.size;
@@ -466,8 +477,8 @@ impl Walk {
         self.shared.entries.get(self.next.checked_sub(1)?)
     }
 
-    /// Starts to unpack a block in another thread, when fewer than `width` others are running.
-    fn start(&mut self, index: usize, width: usize) -> Result<()> {
+    /// Reads a block. The result unpacks it, when fewer than `width` others are running.
+    fn read_block(&mut self, index: usize, width: usize) -> Result<Job> {
         self.use_again(self.shared.blocks[index].block.size)?;
         let place = &self.shared.blocks[index];
         let tag = if self.shared.cipher.is_some() { TAG } else { 0 };
@@ -478,7 +489,7 @@ impl Walk {
         )?;
         let shared = self.shared.clone();
         let running = self.running.clone();
-        let job = move || {
+        Ok(Box::new(move || {
             let _run = Running::wait_to_start(&running, width);
             let _processor = shared.helpers.take_always();
             let b = &shared.blocks[index].block;
@@ -486,7 +497,12 @@ impl Walk {
                 c.open(Use::Block(index as u64), &mut packed)?;
             }
             unpack(b.method, packed, b.size, Some(b), b.hash, &shared.helpers)
-        };
+        }))
+    }
+
+    /// Starts to unpack a block in another thread.
+    fn start(&mut self, index: usize, width: usize) -> Result<()> {
+        let job = self.read_block(index, width)?;
         self.ahead
             .push_back((index, thread::Builder::new().spawn(job)?));
         Ok(())
@@ -511,10 +527,11 @@ impl Walk {
         }
         // If the last block was needed too, then most likely all of them are. Otherwise only
         // unpack what the current entry needs for sure.
-        let goes_on = match &self.current {
-            Some((last, _)) => last + 1 == index,
-            None => index == 0 && self.next == 1,
-        };
+        let goes_on = !self.is_single
+            && match &self.current {
+                Some((last, _)) => last + 1 == index,
+                None => index == 0 && self.next == 1,
+            };
         // One block that takes long must not keep the others from being unpacked, so there can be
         // more of them if they are small and there is enough memory.
         let may_wait = |last: usize, size: u64| {
@@ -534,6 +551,12 @@ impl Walk {
         self.current = None;
         while self.ahead.front().is_some_and(|(i, _)| *i != index) {
             self.ahead.pop_front();
+        }
+        // Starting a thread takes longer than unpacking a small block.
+        if last == index && self.ahead.is_empty() {
+            let data = self.read_block(index, width)?()?;
+            self.current = Some((index, data));
+            return Ok(());
         }
         let first = self.ahead.back().map_or(index, |(i, _)| i + 1);
         for i in first..=last {

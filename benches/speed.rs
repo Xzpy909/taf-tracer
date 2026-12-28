@@ -54,10 +54,11 @@ const FILES: [(&str, u64); 12] = [
 ];
 const LARGE: usize = 3;
 
-const PROFILES: [(&str, Profile); 6] = [
+const PROFILES: [(&str, Profile); 7] = [
     ("stored", Profile::Stored),
     ("fastest", Profile::Fastest),
     ("fast", Profile::Fast),
+    ("game", Profile::Game),
     ("normal", Profile::Normal),
     ("small", Profile::Small),
     ("smallest", Profile::Smallest),

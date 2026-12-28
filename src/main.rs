@@ -32,6 +32,7 @@ Options for create:
                            stored    not packed at all
                            fastest   for moving files quickly
                            fast
+                           game      like fast, but reading single files is much faster
                            normal    the default
                            small     more time and memory
                            smallest  experimental, and very slow, also to unpack
@@ -93,6 +94,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, Failure> {
                     "stored" => Profile::Stored,
                     "fastest" => Profile::Fastest,
                     "fast" => Profile::Fast,
+                    "game" => Profile::Game,
                     "normal" => Profile::Normal,
                     "small" => Profile::Small,
                     "smallest" => Profile::Smallest,

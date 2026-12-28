@@ -4,7 +4,9 @@ mod common;
 
 use common::*;
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, SystemTime};
 use taf_tracer::*;
 
@@ -75,6 +77,7 @@ fn threads_do_not_change_the_archive() {
     let files = samples();
     for (profile, size) in [
         (Profile::Fastest, 100_000),
+        (Profile::Game, 1 << 18),
         (Profile::Normal, 100_000),
         // With fewer blocks than threads, the others help.
         (Profile::Normal, 1 << 24),
@@ -115,6 +118,101 @@ fn single_entries() {
             walk.read_exact(&mut out).unwrap();
             assert!(out == data[..out.len()]);
         }
+    }
+}
+
+/// Counts how much is read.
+struct Counted(Cursor<Vec<u8>>, Arc<AtomicUsize>);
+
+impl Read for Counted {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = self.0.read(out)?;
+        self.1.fetch_add(n, Relaxed);
+        Ok(n)
+    }
+}
+
+impl Seek for Counted {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+#[test]
+fn single_entries_read_nothing_else() {
+    // Each of them has two blocks, and cannot be packed.
+    let files: Vec<_> = (0..9)
+        .map(|i| (i.to_string(), noise(300_000 + i)))
+        .collect();
+    let options = WriteOptions::default().profile(Profile::Game);
+    let count = Arc::new(AtomicUsize::new(0));
+    let data = Counted(Cursor::new(pack(&files, &options)), count.clone());
+    let archive = Archive::from_reader(data, Limits::default()).unwrap();
+    for (i, (_, data)) in files.iter().enumerate() {
+        count.store(0, Relaxed);
+        let mut out = Vec::new();
+        let mut walk = archive.read_entry(i).unwrap();
+        walk.read_to_end(&mut out).unwrap();
+        assert!(out == *data);
+        assert_eq!(count.load(Relaxed), data.len());
+        // It can still go on from there.
+        if let Some((_, next)) = files.get(i + 1) {
+            walk.next_entry().unwrap();
+            out.clear();
+            walk.read_to_end(&mut out).unwrap();
+            assert!(out == *next);
+        }
+    }
+}
+
+#[test]
+fn game_profile() {
+    let mut files = samples();
+    for (name, data) in odd_pictures() {
+        files.push((format!("pictures/{name}"), data));
+    }
+    let options = WriteOptions::default().profile(Profile::Game);
+    for options in [
+        options.clone(),
+        options.clone().block_size(1 << 16),
+        options.clone().password("a b"),
+    ] {
+        let packed = Cursor::new(pack(&files, &options));
+        let limits = Limits::default();
+        let archive = Archive::from_reader_with_password(packed, &"a b".into(), limits).unwrap();
+        check(&archive, &files);
+        std::thread::scope(|s| {
+            for start in 0..4 {
+                let (archive, files) = (&archive, &files);
+                s.spawn(move || {
+                    for (i, (name, data)) in files.iter().enumerate().skip(start).step_by(3) {
+                        let mut out = Vec::new();
+                        let mut entry = archive.read_entry(i).unwrap();
+                        entry.read_to_end(&mut out).unwrap();
+                        assert!(out == *data, "{name}");
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Single blocks are unpacked in the thread of the caller, which may not have much room.
+#[test]
+fn small_stack() {
+    let mut files = pictures();
+    files.push(("notes.txt".to_owned(), text(20_000)));
+    files.push(("player".to_owned(), program(20_000)));
+    for profile in PROFILES {
+        let archive = open(pack(&files, &WriteOptions::default().profile(profile)));
+        let count = files.len();
+        let read = move || {
+            for i in 0..count {
+                io::copy(&mut archive.read_entry(i).unwrap(), &mut io::sink()).unwrap();
+            }
+        };
+        let thread = std::thread::Builder::new().stack_size(1 << 18);
+        thread.spawn(read).unwrap().join().unwrap();
     }
 }
 
