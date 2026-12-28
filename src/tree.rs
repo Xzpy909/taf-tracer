@@ -1,11 +1,14 @@
 //! Adds files and folders from a disk to an archive.
 
+use crate::details;
 use crate::error::{Error, Result};
 use crate::parallel;
+use crate::same::{self, Sum, Summer};
 use crate::skip::SkipReason;
 use crate::writer::{ArchiveWriter, FileOptions};
-use std::fs::{self, File, Metadata};
-use std::io::{Read, Write};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 /// Files up to this size are read several at a time. Opening a file can take longer than reading
@@ -24,6 +27,8 @@ pub struct TreeReport {
     pub files: u64,
     /// How large they are together, in bytes.
     pub bytes: u64,
+    /// How many of the files have the same data as another one, and so need almost no space.
+    pub copies: u64,
     /// What was left out.
     pub skipped: Vec<(PathBuf, SkipReason)>,
 }
@@ -33,17 +38,6 @@ struct Found {
     name: String,
     options: FileOptions,
     size: u64,
-}
-
-fn options(m: &Metadata) -> FileOptions {
-    #[cfg(unix)]
-    let mode = Some(std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777);
-    #[cfg(not(unix))]
-    let mode = None;
-    FileOptions {
-        modified: m.modified().ok(),
-        mode,
-    }
 }
 
 impl<W: Write> ArchiveWriter<W> {
@@ -61,20 +55,33 @@ impl<W: Write> ArchiveWriter<W> {
         &mut self,
         disk: impl AsRef<Path>,
         name: &str,
+        wanted: impl FnMut(&Path) -> bool,
+    ) -> Result<TreeReport> {
+        self.add_trees_if(&[(disk.as_ref().to_owned(), name.to_owned())], wanted)
+    }
+
+    /// Adds several files and folders, each with its path in the archive, like
+    /// [`add_tree_if`](Self::add_tree_if).
+    ///
+    /// This is better than adding them one by one, because it puts similar files of all of them
+    /// next to each other, and only finds files with the same data that are added together.
+    pub fn add_trees_if(
+        &mut self,
+        trees: &[(PathBuf, String)],
         mut wanted: impl FnMut(&Path) -> bool,
     ) -> Result<TreeReport> {
         let mut report = TreeReport::default();
         let mut files = Vec::new();
-        let mut open = vec![(disk.as_ref().to_owned(), name.to_owned())];
+        let mut open: Vec<_> = trees.iter().rev().cloned().collect();
         while let Some((disk, name)) = open.pop() {
             if !wanted(&disk) {
                 continue;
             }
-            let details = fs::symlink_metadata(&disk)?;
-            let kind = details.file_type();
+            let m = fs::symlink_metadata(&disk).map_err(|e| with_path(e.into(), &disk))?;
+            let kind = m.file_type();
             let found = Found {
-                options: options(&details),
-                size: details.len(),
+                options: details::read(&m),
+                size: m.len(),
                 disk,
                 name,
             };
@@ -128,6 +135,7 @@ impl<W: Write> ArchiveWriter<W> {
             let kind = name.rsplit_once('.').map_or("", |(_, e)| e);
             (kind.to_owned(), name.to_owned(), f.name.clone())
         });
+        let mut same = Same::new(&files);
         let mut rest = &files[..];
         while let Some(first) = rest.first() {
             let mut n = 0;
@@ -142,12 +150,9 @@ impl<W: Write> ArchiveWriter<W> {
             }
             if n == 0 {
                 match File::open(&first.disk) {
-                    Ok(file) => {
-                        report.bytes += self
-                            .add_file(&first.name, &first.options, file)
-                            .map_err(|e| with_path(e, &first.disk))?;
-                        report.files += 1;
-                    }
+                    Ok(file) => self
+                        .add_large(first, file, &mut same, report)
+                        .map_err(|e| with_path(e, &first.disk))?,
                     Err(_) => {
                         let skipped = (first.disk.clone(), SkipReason::Unreadable);
                         report.skipped.push(skipped);
@@ -161,24 +166,103 @@ impl<W: Write> ArchiveWriter<W> {
             let data = parallel::map(group, |f| {
                 let mut data = Vec::with_capacity(f.size as usize + 1);
                 File::open(&f.disk)?.read_to_end(&mut data)?;
-                std::io::Result::Ok(data)
+                let sum = same.sizes.contains(&f.size).then(|| same::sum(&data));
+                std::io::Result::Ok((data, sum))
             });
             for (f, data) in group.iter().zip(data) {
-                match data {
-                    Ok(data) => {
-                        self.start_file(&f.name, &f.options)?;
-                        self.write_data(&data)?;
-                        report.files += 1;
-                        report.bytes += data.len() as u64;
-                    }
-                    Err(_) => {
-                        let skipped = (f.disk.clone(), SkipReason::Unreadable);
-                        report.skipped.push(skipped);
-                    }
+                let Ok((data, sum)) = data else {
+                    let skipped = (f.disk.clone(), SkipReason::Unreadable);
+                    report.skipped.push(skipped);
+                    continue;
+                };
+                report.files += 1;
+                report.bytes += data.len() as u64;
+                if let Some(original) = sum.and_then(|s| same.files.get(&s)) {
+                    self.add_copy(&f.name, &f.options, *original)?;
+                    report.copies += 1;
+                    continue;
+                }
+                self.start_file(&f.name, &f.options)?;
+                self.write_data(&data)?;
+                if let Some(sum) = sum {
+                    same.files.insert(sum, self.last_entry());
                 }
             }
         }
         Ok(())
+    }
+
+    /// Adds a file that is not read into memory.
+    fn add_large(
+        &mut self,
+        found: &Found,
+        mut file: File,
+        same: &mut Same,
+        report: &mut TreeReport,
+    ) -> Result<()> {
+        report.files += 1;
+        let Some(places) = same.places.get(&found.disk) else {
+            report.bytes += self.add_file(&found.name, &found.options, file)?;
+            return Ok(());
+        };
+        // Only if one like this was there before, it is worth it to read the file twice.
+        if !same.places_seen.insert(*places) {
+            if let Some(original) = same.files.get(&same::sum_all(&file)?) {
+                report.bytes += self.add_copy(&found.name, &found.options, *original)?;
+                report.copies += 1;
+                return Ok(());
+            }
+            file.rewind()?;
+        }
+        let mut sum = Summer::default();
+        report.bytes += self.add_file_with(&found.name, &found.options, file, |d| sum.add(d))?;
+        // This is the sum of what is in the archive, even if the file is changing.
+        same.files.entry(sum.finish()).or_insert(self.last_entry());
+        Ok(())
+    }
+}
+
+/// What is known about files that could be the same.
+struct Same {
+    /// The sizes that more than one file has.
+    sizes: HashSet<u64>,
+    /// For large files that could be the same as another one: a sum of a few places in them.
+    places: HashMap<PathBuf, Sum>,
+    places_seen: HashSet<Sum>,
+    /// The numbers of the entries with this data.
+    files: HashMap<Sum, usize>,
+}
+
+impl Same {
+    fn new(files: &[Found]) -> Self {
+        let mut seen = HashSet::new();
+        // There is nothing to save for empty files.
+        let sizes = files.iter().map(|f| f.size).filter(|s| *s > 0);
+        let sizes: HashSet<u64> = sizes.filter(|s| !seen.insert(*s)).collect();
+        let is_candidate = |f: &&Found| f.size > SMALL && sizes.contains(&f.size);
+        let large: Vec<&Found> = files.iter().filter(is_candidate).collect();
+        let places = parallel::map(&large, |f| {
+            let places = same::sum_places(File::open(&f.disk)?, f.size)?;
+            // The size is a part of it.
+            std::io::Result::Ok(same::sum(&[&places[..], &f.size.to_le_bytes()].concat()))
+        });
+        let mut counts = HashMap::new();
+        for sum in places.iter().flatten() {
+            *counts.entry(*sum).or_insert(0) += 1;
+        }
+        // If a file cannot be read, that will be noticed when it is added.
+        let places = large
+            .iter()
+            .zip(places)
+            .filter_map(|(f, sum)| Some((f.disk.clone(), sum.ok()?)))
+            .filter(|(_, sum)| counts[sum] > 1)
+            .collect();
+        Same {
+            sizes,
+            places,
+            places_seen: HashSet::new(),
+            files: HashMap::new(),
+        }
     }
 }
 

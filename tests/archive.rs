@@ -219,6 +219,181 @@ fn folders() {
     assert!(fs::read(to.join("deep/8.txt")).unwrap() == text(56));
 }
 
+/// Two files that are the same, large and small, and others that only look like it.
+fn copies() -> Vec<(&'static str, Vec<u8>)> {
+    let large = noise(3_000_000);
+    // The same size, and the same in most places.
+    let mut other = large.clone();
+    other[1_000_000] ^= 1;
+    let small = noise(5000);
+    let mut close = small.clone();
+    close[4000] ^= 1;
+    vec![
+        ("a/large.bin", large.clone()),
+        ("a/notes.txt", small.clone()),
+        ("a/empty", Vec::new()),
+        ("b/large.bin", other),
+        ("b/notes.txt", close),
+        ("b/empty", Vec::new()),
+        // Other kinds of files, so that these are not next to each other at first.
+        ("c/copy.xyz", large.clone()),
+        ("c/again.abc", large),
+        ("c/copy.md", small),
+    ]
+}
+
+#[test]
+fn copies_are_stored_once() {
+    let folder = Folder::new("copies");
+    let from = folder.path().join("from");
+    let files = copies();
+    for (name, data) in &files {
+        fs::create_dir_all(from.join(name).parent().unwrap()).unwrap();
+        fs::write(from.join(name), data).unwrap();
+    }
+    let total: u64 = files.iter().map(|f| f.1.len() as u64).sum();
+    let trees = ["a", "b", "c"].map(|n| (from.join(n), n.to_owned()));
+    for (n, options) in [
+        WriteOptions::default().profile(Profile::Stored),
+        WriteOptions::default().profile(Profile::Normal),
+        WriteOptions::default()
+            .profile(Profile::Fastest)
+            .block_size(1 << 16)
+            .password("Whiplash"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut w = ArchiveWriter::new(Vec::new(), options).unwrap();
+        let report = w.add_trees_if(&trees, |_| true).unwrap();
+        assert_eq!((report.files, report.copies), (9, 3));
+        assert_eq!(report.bytes, total);
+        let packed = w.finish().unwrap();
+        assert!(packed.len() < 6_100_000, "{}", packed.len());
+
+        // The files are exactly as large as what may be unpacked.
+        let mut limits = Limits::default();
+        limits.max_size = Some(total);
+        let open = |limits: &Limits| {
+            let data = Cursor::new(packed.clone());
+            Archive::from_reader_with_password(data, &"Whiplash".into(), limits.clone()).unwrap()
+        };
+        let archive = open(&limits);
+        let to = folder.path().join(format!("to{n}"));
+        let report = archive.extract(&to, &ExtractOptions::default()).unwrap();
+        assert_eq!((report.files, report.bytes), (9, total));
+        for (name, data) in &files {
+            assert!(fs::read(to.join(name)).unwrap() == *data, "{name}");
+        }
+        // Copies count too, or they could fill a disk.
+        limits.max_size = Some(total - 1);
+        let to = folder.path().join(format!("limit{n}"));
+        let result = open(&limits).extract(to, &ExtractOptions::default());
+        assert!(matches!(result, Err(Error::LimitExceeded(_))));
+
+        // Each one on its own, without the others.
+        let archive = open(&Limits::default());
+        let copies = archive.entries().iter().filter(|e| e.is_copy).count();
+        assert_eq!(copies, 3);
+        let mut walk = archive.walk();
+        for (i, e) in archive.entries().iter().enumerate() {
+            walk.next_entry();
+            let Some((name, data)) = files.iter().find(|f| f.0 == e.path) else {
+                assert!(e.is_dir());
+                continue;
+            };
+            assert_eq!(e.size, data.len() as u64);
+            let mut out = Vec::new();
+            walk.read_to_end(&mut out).unwrap();
+            assert!(out == *data, "{name}");
+            out.clear();
+            let mut one = archive.read_entry(i).unwrap();
+            one.read_to_end(&mut out).unwrap();
+            assert!(out == *data, "{name}");
+            let to = folder.path().join(format!("one{n}-{i}"));
+            let options = ExtractOptions::default();
+            let report = archive.extract_if(&to, &options, |e| e.path == *name);
+            assert_eq!(report.unwrap().files, 1);
+            assert!(fs::read(to.join(name)).unwrap() == *data, "{name}");
+        }
+    }
+}
+
+/// Details from Windows are in the archive on every system, and do no harm on others.
+#[test]
+fn windows_details() {
+    let created = SystemTime::UNIX_EPOCH + Duration::new(1_000_000_000, 123_456_700);
+    let modified = created - Duration::from_secs(1000);
+    let all = FileOptions::default()
+        .modified(modified)
+        .created(created)
+        .hidden(true)
+        .read_only(true);
+    let mut w = ArchiveWriter::new(Vec::new(), &WriteOptions::default()).unwrap();
+    w.add_directory("Calypso", &all).unwrap();
+    w.add_file("Calypso/a", &all, &b"one"[..]).unwrap();
+    w.add_file("Calypso/b", &FileOptions::default(), &b"two"[..])
+        .unwrap();
+    let archive = open(w.finish().unwrap());
+    let details: Vec<_> = archive
+        .entries()
+        .iter()
+        .map(|e| (e.created, e.hidden, e.read_only))
+        .collect();
+    let (yes, no) = ((Some(created), true, true), (None, false, false));
+    assert_eq!(details, [yes, yes, no]);
+
+    let folder = Folder::new("windows-details");
+    let _ = archive
+        .extract(folder.path(), &ExtractOptions::default())
+        .unwrap();
+    // Also when files are replaced that are read-only.
+    let options = ExtractOptions::default().overwrite(true);
+    let _ = archive.extract(folder.path(), &options).unwrap();
+    assert_eq!(fs::read(folder.path().join("Calypso/a")).unwrap(), b"one");
+    let details = |name: &str| fs::metadata(folder.path().join(name)).unwrap();
+    assert_eq!(details("Calypso/a").modified().unwrap(), modified);
+    assert_eq!(details("Calypso").modified().unwrap(), modified);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        for (name, expected) in [("Calypso", 3), ("Calypso/a", 3), ("Calypso/b", 0)] {
+            let m = details(name);
+            assert_eq!(m.file_attributes() & 3, expected, "{name}");
+            assert_eq!(m.created().unwrap() == created, expected == 3, "{name}");
+        }
+        // Nothing is left of what this needed on the way.
+        assert_eq!(
+            fs::read_dir(folder.path().join("Calypso")).unwrap().count(),
+            2
+        );
+        // They are read from the disk too.
+        let mut w = ArchiveWriter::new(Vec::new(), &WriteOptions::default()).unwrap();
+        let _ = w
+            .add_tree(folder.path().join("Calypso"), "Calypso")
+            .unwrap();
+        for e in open(w.finish().unwrap()).entries() {
+            let expected = !e.path.ends_with('b');
+            assert_eq!((e.hidden, e.read_only), (expected, expected));
+            assert_eq!(e.created == Some(created), expected);
+        }
+        // Otherwise the folder cannot be deleted.
+        for name in ["Calypso", "Calypso/a"] {
+            let mut p = details(name).permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            fs::set_permissions(folder.path().join(name), p).unwrap();
+        }
+    }
+}
+
+/// Where the archives for the next tests are, from this version of the format and the one before.
+/// Only new ones can be written.
+fn data_files(name: &str) -> [std::path::PathBuf; 2] {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    [data.join(name), data.join("older").join(name)]
+}
+
 /// If this fails, the format has changed, and archives that exist cannot be read any more. Then
 /// it needs a new version number. `TAF_WRITE_DATA=1 cargo test` writes the files again.
 #[test]
@@ -230,10 +405,8 @@ fn format_stays_the_same() {
         ("noise".to_owned(), noise(300)),
     ];
     for profile in PROFILES {
-        let name = format!("{profile:?}").to_lowercase();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/data")
-            .join(format!("{name}.taf"));
+        let name = format!("{profile:?}.taf").to_lowercase();
+        let [path, older] = data_files(&name);
         if std::env::var_os("TAF_WRITE_DATA").is_some() {
             fs::write(
                 &path,
@@ -242,7 +415,52 @@ fn format_stays_the_same() {
             .unwrap();
         }
         check(&Archive::open(&path).unwrap(), &files);
+        check(&Archive::open(&older).unwrap(), &files);
     }
+}
+
+/// The same for copies and details of files.
+#[test]
+fn details_format_stays_the_same() {
+    let [path, _] = data_files("details.taf");
+    let time = SystemTime::UNIX_EPOCH + Duration::new(1_000_000_000, 700);
+    let options = FileOptions::default().modified(time).created(time);
+    if std::env::var_os("TAF_WRITE_DATA").is_some() {
+        let folder = Folder::new("data");
+        let mut w = ArchiveWriter::create(&path, &WriteOptions::default()).unwrap();
+        w.add_directory("Calypso", &options.clone().hidden(true))
+            .unwrap();
+        w.add_file("Calypso/a", &options.read_only(true), &b"one"[..])
+            .unwrap();
+        for name in ["x", "y"] {
+            fs::write(folder.path().join(name), text(5000)).unwrap();
+        }
+        let _ = w.add_tree(folder.path(), "").unwrap();
+        w.finish().unwrap();
+    }
+    let archive = Archive::open(&path).unwrap();
+    let [dir, a, x, y] = archive.entries() else {
+        panic!("there should be four entries");
+    };
+    assert_eq!(
+        (dir.hidden, dir.read_only, dir.created),
+        (true, false, Some(time))
+    );
+    assert_eq!(
+        (a.hidden, a.read_only, a.created),
+        (false, true, Some(time))
+    );
+    assert_eq!(
+        (x.is_copy, x.created, y.is_copy, y.size),
+        (false, None, true, 5000)
+    );
+    let mut out = Vec::new();
+    archive
+        .read_entry(3)
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    assert!(out == text(5000));
 }
 
 /// The same for archives with a password. These are different each time they are made.
@@ -253,44 +471,48 @@ fn encrypted_format_stays_the_same() {
         ("noise".to_owned(), noise(300)),
     ];
     let password = Password::from("Whiplash Größe");
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/encrypted.taf");
+    let paths = data_files("encrypted.taf");
     if std::env::var_os("TAF_WRITE_DATA").is_some() {
         let options = WriteOptions::default().password(password.clone());
-        fs::write(&path, pack(&files, &options)).unwrap();
+        fs::write(&paths[0], pack(&files, &options)).unwrap();
     }
-    let archive = Archive::open_with_password(&path, &password, Limits::default()).unwrap();
-    assert!(archive.is_encrypted());
-    check(&archive, &files);
-    assert!(matches!(Archive::open(&path), Err(Error::PasswordNeeded)));
+    for path in paths {
+        let archive = Archive::open_with_password(&path, &password, Limits::default()).unwrap();
+        assert!(archive.is_encrypted());
+        check(&archive, &files);
+        assert!(matches!(Archive::open(&path), Err(Error::PasswordNeeded)));
+    }
 }
 
 /// The same for recovery data. The archive must also stay what it was before.
 #[test]
 fn recovery_format_stays_the_same() {
     let files = [("notes.txt".to_owned(), text(90_000))];
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/recovery.taf");
+    let paths = data_files("recovery.taf");
     let options = WriteOptions::default().profile(Profile::Fast);
     if std::env::var_os("TAF_WRITE_DATA").is_some() {
         let mut file = std::io::Cursor::new(pack(&files, &options));
         Recovery::default().percent(20).add(&mut file).unwrap();
-        fs::write(&path, file.into_inner()).unwrap();
+        fs::write(&paths[0], file.into_inner()).unwrap();
     }
-    let good = fs::read(&path).unwrap();
-    let archive = Archive::open(&path).unwrap();
-    assert!(archive.has_recovery() && archive.recovery_size() < good.len() as u64 / 2);
-    check(&archive, &files);
+    for path in paths {
+        let good = fs::read(&path).unwrap();
+        let archive = Archive::open(&path).unwrap();
+        assert!(archive.has_recovery() && archive.recovery_size() < good.len() as u64 / 2);
+        check(&archive, &files);
 
-    let mut bad = good.clone();
-    bad[5000..9000].fill(0);
-    let mut out = std::io::Cursor::new(Vec::new());
-    let report = Recovery::default()
-        .repair(&mut std::io::Cursor::new(bad), &mut out)
-        .unwrap();
-    assert_eq!((report.damaged, report.lost), (2, 0));
-    assert!(out.into_inner() == good);
-    // New recovery data is the same too.
-    let own = good.len() - archive.recovery_size() as usize;
-    let mut file = std::io::Cursor::new(good[..own].to_vec());
-    Recovery::default().percent(20).add(&mut file).unwrap();
-    assert!(file.into_inner() == good);
+        let mut bad = good.clone();
+        bad[5000..9000].fill(0);
+        let mut out = std::io::Cursor::new(Vec::new());
+        let report = Recovery::default()
+            .repair(&mut std::io::Cursor::new(bad), &mut out)
+            .unwrap();
+        assert_eq!((report.damaged, report.lost), (2, 0));
+        assert!(out.into_inner() == good);
+        // New recovery data is the same too.
+        let own = good.len() - archive.recovery_size() as usize;
+        let mut file = std::io::Cursor::new(good[..own].to_vec());
+        Recovery::default().percent(20).add(&mut file).unwrap();
+        assert!(file.into_inner() == good);
+    }
 }

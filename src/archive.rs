@@ -21,7 +21,8 @@ impl<T: Read + Seek + Send> ReadSeek for T {}
 #[non_exhaustive]
 pub struct Limits {
     /// How much one pass over an archive may unpack in total, in bytes. This includes data that
-    /// has to be unpacked only to get to what is behind it. There is no such limit by default.
+    /// has to be unpacked only to get to what is behind it, and each copy of a file. There is no
+    /// such limit by default.
     pub max_size: Option<u64>,
     /// How many times larger than the archive the unpacked data may be. This only counts from
     /// [`free_size`](Self::free_size) on. The default is 2000.
@@ -252,12 +253,15 @@ impl Archive {
             return corrupt("the blocks have the wrong sizes");
         }
         let mut total = 0u64;
+        let mut last = 0;
         let starts = entries
             .iter()
             .map(|e| {
-                let start = total;
-                total = total.saturating_add(e.size);
-                start
+                if !e.is_copy {
+                    last = total;
+                    total = total.saturating_add(e.size);
+                }
+                last
             })
             .collect();
         if total != start {
@@ -320,6 +324,7 @@ impl Archive {
             pos: 0,
             end: 0,
             current: None,
+            is_free: false,
             ahead: VecDeque::new(),
         }
     }
@@ -365,6 +370,9 @@ pub struct Walk {
     pos: u64,
     end: u64,
     current: Option<(usize, Vec<u8>)>,
+    /// Whether the current entry is a copy that uses a block which was unpacked for the entry
+    /// before it. Without a limit on this, a small archive could have endless copies.
+    is_free: bool,
     /// Blocks that are being unpacked because they will be needed soon.
     ahead: VecDeque<(usize, JoinHandle<Data>)>,
     /// How much may still be unpacked.
@@ -380,9 +388,27 @@ impl Walk {
         if let Some(e) = e {
             self.pos = self.shared.starts[self.next];
             self.end = self.pos + e.size;
+            self.is_free = e.is_copy;
             self.next += 1;
         }
         e
+    }
+
+    /// Whether the entry after the current one is a copy of it.
+    pub(crate) fn has_copy(&self) -> bool {
+        self.shared
+            .entries
+            .get(self.next)
+            .is_some_and(|e| e.is_copy)
+    }
+
+    /// Counts data that is used once more without unpacking it again.
+    pub(crate) fn use_again(&mut self, size: u64) -> Result<()> {
+        self.budget = self
+            .budget
+            .checked_sub(size)
+            .ok_or(Error::LimitExceeded("the archive unpacks to too much data"))?;
+        Ok(())
     }
 
     /// The current entry.
@@ -392,11 +418,8 @@ impl Walk {
 
     /// Starts to unpack a block in another thread.
     fn start(&mut self, index: usize) -> Result<()> {
+        self.use_again(self.shared.blocks[index].block.size)?;
         let place = &self.shared.blocks[index];
-        self.budget = self
-            .budget
-            .checked_sub(place.block.size)
-            .ok_or(Error::LimitExceeded("the archive unpacks to too much data"))?;
         let tag = if self.shared.cipher.is_some() { TAG } else { 0 };
         let mut packed = read_vec(
             &mut *self.shared.file(),
@@ -483,6 +506,11 @@ impl Walk {
         if !self.current.as_ref().is_some_and(|(i, _)| is_in(*i)) {
             let index = blocks.partition_point(|b| b.start <= self.pos) - 1;
             self.load(index)?;
+            self.is_free = false;
+        }
+        if self.is_free {
+            self.use_again(self.end - self.pos)?;
+            self.is_free = false;
         }
         let Some((index, data)) = &self.current else {
             return Ok(&[]);

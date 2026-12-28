@@ -119,8 +119,14 @@ impl WriteOptions {
 pub struct FileOptions {
     /// When the file was modified.
     pub modified: Option<SystemTime>,
+    /// When the file was made.
+    pub created: Option<SystemTime>,
     /// The permissions as in Unix, with the bits `0o7777`.
     pub mode: Option<u32>,
+    /// Whether Windows should hide it.
+    pub hidden: bool,
+    /// Whether Windows should protect it from changes.
+    pub read_only: bool,
 }
 
 impl FileOptions {
@@ -130,9 +136,27 @@ impl FileOptions {
         self
     }
 
+    /// Sets [`created`](Self::created).
+    pub fn created(mut self, time: SystemTime) -> Self {
+        self.created = Some(time);
+        self
+    }
+
     /// Sets [`mode`](Self::mode).
     pub fn mode(mut self, mode: u32) -> Self {
         self.mode = Some(mode);
+        self
+    }
+
+    /// Sets [`hidden`](Self::hidden).
+    pub fn hidden(mut self, yes: bool) -> Self {
+        self.hidden = yes;
+        self
+    }
+
+    /// Sets [`read_only`](Self::read_only).
+    pub fn read_only(mut self, yes: bool) -> Self {
+        self.read_only = yes;
         self
     }
 }
@@ -166,7 +190,8 @@ type Packed = Result<(Block, Vec<u8>)>;
 /// ```
 ///
 /// Files are packed together with those before them. So the archive is smaller if similar files
-/// are next to each other. [`add_tree`](Self::add_tree) sorts them by itself.
+/// are next to each other. [`add_tree`](Self::add_tree) sorts them by itself. It also stores files
+/// with the same data only once, however far they are from each other.
 ///
 /// Without [`finish`](Self::finish), the archive has no list of its entries, and cannot be read.
 pub struct ArchiveWriter<W: Write> {
@@ -192,6 +217,8 @@ pub struct ArchiveWriter<W: Write> {
     /// The header, and the lock if there is a password.
     head: Vec<u8>,
     entries: Vec<Entry>,
+    /// The numbers of entries that are copies, and of the files with their data.
+    copies: Vec<(usize, usize)>,
     paths: HashSet<String>,
     /// How much was written.
     pos: u64,
@@ -248,6 +275,7 @@ impl<W: Write> ArchiveWriter<W> {
             jobs: VecDeque::new(),
             blocks: Vec::new(),
             entries: Vec::new(),
+            copies: Vec::new(),
             paths: HashSet::new(),
             pos: head.len() as u64,
             block_count: 0,
@@ -258,11 +286,17 @@ impl<W: Write> ArchiveWriter<W> {
     }
 
     /// Adds a file with all data that `data` gives. Returns the size of the data.
-    pub fn add_file(
+    pub fn add_file(&mut self, path: &str, options: &FileOptions, data: impl Read) -> Result<u64> {
+        self.add_file_with(path, options, data, |_| {})
+    }
+
+    /// Adds a file, and also gives all of its data to `see`.
+    pub(crate) fn add_file_with(
         &mut self,
         path: &str,
         options: &FileOptions,
         mut data: impl Read,
+        mut see: impl FnMut(&[u8]),
     ) -> Result<u64> {
         self.start_file(path, options)?;
         let mut buf = vec![0; 1 << 17];
@@ -271,6 +305,7 @@ impl<W: Write> ArchiveWriter<W> {
             match data.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    see(&buf[..n]);
                     self.write_data(&buf[..n])?;
                     size += n as u64;
                 }
@@ -292,6 +327,27 @@ impl<W: Write> ArchiveWriter<W> {
         self.file_start = self.data.len();
         self.is_in_file = true;
         Ok(())
+    }
+
+    /// The number of the entry that was added last.
+    pub(crate) fn last_entry(&self) -> usize {
+        self.entries.len() - 1
+    }
+
+    /// Adds a file with exactly the data of the file with this number, which is not a copy itself.
+    pub(crate) fn add_copy(
+        &mut self,
+        path: &str,
+        options: &FileOptions,
+        original: usize,
+    ) -> Result<u64> {
+        self.begin(path, EntryKind::File, options)?;
+        let copy = self.last_entry();
+        self.entries[copy].is_copy = true;
+        let size = self.entries[original].size;
+        self.entries[copy].size = size;
+        self.copies.push((copy, original));
+        Ok(size)
     }
 
     /// Adds a folder. This is only necessary for folders that are empty, or to keep their details.
@@ -336,7 +392,10 @@ impl<W: Write> ArchiveWriter<W> {
         self.end_file();
         let mut entry = Entry::new(path.to_owned(), kind);
         entry.modified = options.modified;
+        entry.created = options.created;
         entry.mode = options.mode.map(|m| m & 0o7777);
+        entry.hidden = options.hidden;
+        entry.read_only = options.read_only;
         self.entries.push(entry);
         Ok(())
     }
@@ -449,6 +508,22 @@ impl<W: Write> ArchiveWriter<W> {
         Ok(())
     }
 
+    /// Puts each copy after the file with its data. The other entries keep their order.
+    fn move_copies(&mut self) {
+        if self.copies.is_empty() {
+            return;
+        }
+        let mut places: Vec<usize> = (0..self.entries.len()).collect();
+        for (copy, original) in &self.copies {
+            places[*copy] = *original;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        let mut placed: Vec<_> = places.into_iter().zip(entries).collect();
+        // The file was added before its copies, so it stays the first of them.
+        placed.sort_by_key(|(place, _)| *place);
+        self.entries = placed.into_iter().map(|(_, e)| e).collect();
+    }
+
     /// Writes the rest of the data and the list of entries, and returns the writer.
     pub fn finish(mut self) -> Result<W> {
         self.check()?;
@@ -457,6 +532,7 @@ impl<W: Write> ArchiveWriter<W> {
         while !self.jobs.is_empty() {
             self.write_block()?;
         }
+        self.move_copies();
         let index = index::write(&self.blocks, &self.entries);
         let (size, hash) = (index.len() as u64, hash(&index));
         let (method, mut packed) = codec::pack(index, Effort::NORMAL);

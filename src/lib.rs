@@ -45,6 +45,7 @@
 mod archive;
 mod codec;
 mod crypt;
+mod details;
 mod entry;
 mod error;
 mod extract;
@@ -53,6 +54,7 @@ mod hash;
 mod index;
 mod parallel;
 mod recovery;
+mod same;
 mod skip;
 mod tree;
 mod writer;

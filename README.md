@@ -44,7 +44,7 @@ let report = archive.extract("copy", &ExtractOptions::default())?;
 ```
 
 `cargo doc --open` shows the rest. The library needs Rust 1.88. It only uses
-other libraries for passwords and recovery data, see below.
+other libraries for passwords, recovery data and finding files that are the same, see below.
  
 ## Profiles
  
@@ -91,6 +91,10 @@ cargo bench -- --help          the other options
 - Lists the contents, and unpacks single files without unpacking the whole archive.
 - Checksums for all data. Damaged archives give errors, and never a panic, and what is not in a
   damaged block can still be read.
+- Files with the same data are stored only once, however large they are and wherever they are. All of
+  them come out again. `add_tree` and the command do this, but not `add_file`.
+- Keeps when files were modified, and the permissions of Unix. On Windows, it keeps when files were
+  made, and whether they are hidden or read-only. Other systems leave out what they do not have.
 - Archives larger than the memory of the computer.
 - Files cannot be written outside the folder that you unpack to, whatever names or links the archive
   contains. Limits on the unpacked size protect against small archives that grow enormously.
@@ -154,11 +158,14 @@ What this means for your files:
 - Newer versions of the library will read all archives from older releases, starting with the first
   stable one. Until then, the format can change at any time, so do not keep your only copy of
   something in it.
+- This version also reads the archives from before it had copies and details from Windows.
 - An older version of the library will give a clear error for an archive that is too new for it.
  
 In short, the data of all files is cut into blocks, which are packed independently of each other.
 That is why all processors can work at the same time, and why a single file does not need the whole
-archive. The list of files comes at the end. The details are in `src/index.rs`.
+archive. The list of files comes at the end. It says which files have the same data as another one,
+so if that data gets damaged, all of these files are. BLAKE2b with 256 bits decides whether data is
+the same. The details are in `src/index.rs`.
  
 ## Speed and unsafe code
  

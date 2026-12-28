@@ -5,14 +5,16 @@
 //! written through them, and no other links are followed either.
 
 use crate::archive::{Archive, Walk};
+use crate::details;
 use crate::entry::{Entry, EntryKind};
 use crate::error::{Error, Result};
 use crate::parallel;
 use crate::skip::SkipReason;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, FileTimes, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Files up to this size are written several at a time. Making a file can take longer than
 /// writing its data, above all on Windows.
@@ -78,6 +80,9 @@ impl Archive {
         let mut x = Extractor::new(folder, options);
         let mut walk = self.walk();
         while let Some(entry) = walk.next_entry() {
+            if !entry.is_copy {
+                x.last_data = None;
+            }
             if wanted(entry) {
                 let entry = entry.clone();
                 x.entry(&entry, &mut walk)?;
@@ -104,8 +109,17 @@ struct Extractor {
     /// Folders whose details can only be set when nothing more is written to them.
     folder_details: Vec<(PathBuf, Entry)>,
     /// Small files that were not written yet.
-    pending: Vec<(PathBuf, Entry, Vec<u8>)>,
+    pending: Vec<(PathBuf, Entry, Arc<Vec<u8>>)>,
     pending_size: usize,
+    /// The data of the last file that was written, if a copy of it comes next.
+    last_data: Option<LastData>,
+}
+
+/// Data that is needed again, so that it does not have to be unpacked again.
+enum LastData {
+    Small(Arc<Vec<u8>>),
+    /// The file that it was written to.
+    Large(File),
 }
 
 /// Splits a path from an archive into its parts. Returns None if it could lead out of the folder.
@@ -227,6 +241,7 @@ impl Extractor {
             folder_details: Vec::new(),
             pending: Vec::new(),
             pending_size: 0,
+            last_data: None,
         }
     }
 
@@ -346,7 +361,7 @@ impl Extractor {
         let path = match self.look(&parts)? {
             Place::Free(path) => path,
             Place::Replace(path) => {
-                fs::remove_file(&path)?;
+                details::remove_file(&path)?;
                 path
             }
             Place::Taken => {
@@ -354,21 +369,38 @@ impl Extractor {
                 return Ok(());
             }
         };
+        let last_data = self.last_data.take();
+        if last_data.is_some() {
+            walk.use_again(entry.size)?;
+        }
         if entry.size <= SMALL {
-            let mut data = Vec::with_capacity(entry.size as usize);
-            walk.for_each(|d| {
-                data.extend_from_slice(d);
-                Ok(())
-            })?;
-            self.pending_size += data.len();
+            let data = match last_data {
+                Some(LastData::Small(data)) => data,
+                _ => {
+                    let mut data = Vec::with_capacity(entry.size as usize);
+                    walk.for_each(|d| {
+                        data.extend_from_slice(d);
+                        Ok(())
+                    })?;
+                    self.pending_size += data.len();
+                    Arc::new(data)
+                }
+            };
+            if walk.has_copy() {
+                self.last_data = Some(LastData::Small(data.clone()));
+            }
             self.pending.push((path, entry.clone(), data));
             if self.pending.len() >= MAX_PENDING || self.pending_size >= MAX_PENDING_SIZE {
                 self.write_pending()?;
             }
         } else {
-            write_file(&path, entry, |file| {
-                walk.for_each(|d| Ok(file.write_all(d)?))
+            let file = write_file(&path, entry, |file| match last_data {
+                Some(LastData::Large(from)) => copy_file(from, entry.size, file),
+                _ => walk.for_each(|d| Ok(file.write_all(d)?)),
             })?;
+            if walk.has_copy() {
+                self.last_data = Some(LastData::Large(file));
+            }
         }
         self.report.files += 1;
         self.report.bytes += entry.size;
@@ -381,7 +413,7 @@ impl Extractor {
         self.pending_size = 0;
         let files = std::mem::take(&mut self.pending);
         parallel::map(&files, |(path, entry, data)| {
-            write_file(path, entry, |file| Ok(file.write_all(data)?))
+            write_file(path, entry, |file| Ok(file.write_all(data)?)).map(drop)
         })
         .into_iter()
         .collect()
@@ -398,10 +430,7 @@ impl Extractor {
         // Folders inside of others come later, and have to be done first.
         self.folder_details.sort_by(|a, b| b.0.cmp(&a.0));
         for (path, entry) in &self.folder_details {
-            // Not all systems can open a folder.
-            if let Ok(f) = open_folder(path) {
-                set_details(&f, entry)?;
-            }
+            details::set_folder(path, entry)?;
         }
         Ok(self.report)
     }
@@ -431,7 +460,7 @@ impl Extractor {
                 let new = PathBuf::from(new);
                 let made = (self.symlink)(target, &new).is_ok();
                 if made {
-                    fs::remove_file(&path)?;
+                    details::remove_file(&path)?;
                     fs::rename(&new, &path)?;
                 }
                 made
@@ -456,47 +485,27 @@ fn write_file(
     path: &Path,
     entry: &Entry,
     write: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<()> {
-    // This fails if something is there, even if it is a link.
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    let result = write(&mut file).and_then(|()| set_details(&file, entry));
-    if result.is_err() {
-        // Do not leave a file that looks as if it was complete.
-        drop(file);
-        let _ = fs::remove_file(path);
+) -> Result<File> {
+    let mut file = details::new_file(path, entry)?;
+    match write(&mut file).and_then(|()| details::set(&file, entry)) {
+        Ok(()) => Ok(file),
+        Err(e) => {
+            // Do not leave a file that looks as if it was complete.
+            drop(file);
+            let _ = fs::remove_file(path);
+            Err(e)
+        }
     }
-    result
 }
 
-/// Opens a folder to set its details.
-#[cfg(not(windows))]
-fn open_folder(path: &Path) -> io::Result<File> {
-    File::open(path)
-}
-
-/// Windows only opens folders with this flag, and only changes their time with this access.
-#[cfg(windows)]
-fn open_folder(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-}
-
-/// Sets the time and the permissions.
-fn set_details(file: &File, entry: &Entry) -> Result<()> {
-    if let Some(t) = entry.modified {
-        // Some file systems cannot have every time, which is no reason to stop.
-        let _ = file.set_times(FileTimes::new().set_modified(t));
-    }
-    #[cfg(unix)]
-    if let Some(mode) = entry.mode {
-        use std::os::unix::fs::PermissionsExt;
-        // Without the bits that would run a program as another user.
-        file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+/// Copies a file of this size that was just written.
+fn copy_file(mut from: File, size: u64, to: &mut File) -> Result<()> {
+    from.rewind()?;
+    let mut from = BufReader::with_capacity(1 << 20, from).take(size);
+    if io::copy(&mut from, to)? != size {
+        return Err(Error::Io(io::Error::other(
+            "a file was changed while it was unpacked",
+        )));
     }
     Ok(())
 }

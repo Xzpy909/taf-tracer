@@ -34,7 +34,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => e.fmt(f),
             Error::NotAnArchive => f.write_str("not a TAF archive"),
-            Error::Version(v) if *v > crate::index::ENCRYPTED_VERSION => write!(
+            Error::Version(v) if *v > crate::index::NEWEST_VERSION => write!(
                 f,
                 "the archive has version {v} of the format, which is too new for this program"
             ),

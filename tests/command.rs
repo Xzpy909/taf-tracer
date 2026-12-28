@@ -139,3 +139,41 @@ fn recovery() {
     assert!(message.contains("no recovery data"), "{message}");
     assert!(!path("e.taf").exists());
 }
+
+#[test]
+fn copies() {
+    let folder = Folder::new("command-copies");
+    let path = |name: &str| folder.path().join(name);
+    let taf = |args: &[&str]| run(&folder, args);
+    for name in ["Calypso", "Moonforge"] {
+        fs::create_dir(path(name)).unwrap();
+        fs::write(path(name).join("video"), noise(2_000_000)).unwrap();
+        fs::write(path(name).join("own"), noise(name.len() * 1000)).unwrap();
+    }
+    // They are noticed even if they come from different folders of the command.
+    let out = taf(&["create", "-b", "1", "a.taf", "Calypso", "Moonforge"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("1 of them"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert!(fs::metadata(path("a.taf")).unwrap().len() < 2_100_000);
+    assert!(text(&taf(&["test", "a.taf"]).stdout).contains("4 files are fine, 0 are"));
+
+    // Damage in data that two files use is damage to both.
+    let mut data = fs::read(path("a.taf")).unwrap();
+    data[1_500_000] ^= 1;
+    fs::write(path("bad.taf"), data).unwrap();
+    let out = taf(&["test", "bad.taf"]);
+    assert_eq!(out.status.code(), Some(1));
+    let errors = text(&out.stderr);
+    assert!(errors.contains("Calypso/video: "), "{errors}");
+    assert!(errors.contains("Moonforge/video: "), "{errors}");
+
+    // The data of a file that is not wanted is still there for its copy.
+    let out = taf(&["extract", "a.taf", "Moonforge/video", "-o", "to"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(fs::read(path("to/Moonforge/video")).unwrap() == noise(2_000_000));
+    assert!(!path("to/Calypso").exists());
+}
