@@ -1,2 +1,3 @@
-# Git must never change line ends in archives.
+# Git must never change line ends in archives and pictures.
 *.taf binary
+*.jpg binary
