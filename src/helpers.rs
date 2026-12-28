@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
-use std::thread;
 
 /// Counts how many threads may still be started. What helpers do never depends on how many there
 /// are, so an archive is the same on all computers.
@@ -37,25 +36,9 @@ impl Helpers {
         (before > 0).then_some(helper)
     }
 
-    /// Runs `work` in this thread, and at the same time on each processor that is free.
-    pub(crate) fn run(&self, work: impl Fn() + Sync) {
-        // Those that are done early must not be started again.
-        let free: Vec<Helper> = std::iter::from_fn(|| self.take()).collect();
-        if free.is_empty() {
-            return work();
-        }
-        thread::scope(|s| {
-            let work = &work;
-            for helper in free {
-                let job = move || {
-                    let _helper = helper;
-                    work();
-                };
-                // If there cannot be more threads, the others do the work.
-                let _ = thread::Builder::new().spawn_scoped(s, job);
-            }
-            work();
-        });
+    /// Whether there is more work that cannot wait than there are processors.
+    pub(crate) fn are_short(&self) -> bool {
+        self.0.load(Relaxed) < 0
     }
 }
 
@@ -66,16 +49,9 @@ mod tests {
     #[test]
     fn helpers_come_back() {
         let helpers = Helpers::new(3);
-        for _ in 0..2 {
-            let count = AtomicIsize::new(0);
-            helpers.run(|| {
-                count.fetch_add(1, Relaxed);
-            });
-            assert_eq!(count.into_inner(), 4);
-        }
         let used = [(); 4].map(|_| helpers.take_always());
-        assert!(helpers.take().is_none());
+        assert!(helpers.are_short() && helpers.take().is_none());
         drop(used);
-        assert!(helpers.take().is_some());
+        assert!(!helpers.are_short() && helpers.take().is_some());
     }
 }

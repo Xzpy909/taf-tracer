@@ -1,12 +1,11 @@
 //! What was found for the positions that come next.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 
-/// The most positions in a window.
-const SIZE: usize = 1 << 16;
 /// Matches are in this many lists, so that several threads can add some at the same time.
-pub(crate) const LISTS: usize = 64;
+pub(crate) const LISTS: usize = 256;
 const AT_BITS: u32 = u32::BITS - LISTS.ilog2();
 const NOTHING: u32 = u32::MAX;
 
@@ -30,7 +29,6 @@ impl List {
 /// The matches at all positions of a part of the data.
 pub(crate) struct Window {
     start: usize,
-    end: usize,
     lists: Vec<Mutex<List>>,
     /// The list of each position, and where its matches are in there.
     places: Vec<AtomicU32>,
@@ -40,27 +38,21 @@ impl Window {
     pub(crate) fn new() -> Self {
         Window {
             start: 0,
-            end: 0,
             lists: (0..LISTS).map(|_| Mutex::default()).collect(),
-            places: (0..SIZE).map(|_| AtomicU32::new(NOTHING)).collect(),
+            places: Vec::new(),
         }
     }
 
-    /// Starts again at a position, without any matches. Returns where the window ends, which is
-    /// at `len` or earlier.
-    pub(crate) fn clear(&mut self, start: usize, len: usize) -> usize {
-        self.start = start;
-        self.end = len.min(start + SIZE);
+    /// Starts again with other positions, without any matches.
+    pub(crate) fn clear(&mut self, range: Range<usize>) {
+        self.start = range.start;
         for list in &mut self.lists {
             let list = list.get_mut().unwrap_or_else(|e| e.into_inner());
             list.items.clear();
         }
-        self.places.fill_with(|| AtomicU32::new(NOTHING));
-        self.end
-    }
-
-    pub(crate) fn end(&self) -> usize {
-        self.end
+        self.places.clear();
+        self.places
+            .resize_with(range.len(), || AtomicU32::new(NOTHING));
     }
 
     pub(crate) fn list(&self, number: usize) -> MutexGuard<'_, List> {
