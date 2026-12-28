@@ -99,7 +99,7 @@ pub(crate) fn unpack(method: Method, data: Vec<u8>, size: usize) -> Result<Vec<u
 
 /// Memory for the unpacked data. This gives an error if there is not enough, and the system only
 /// has to provide the memory when it is used.
-fn zeros(size: usize) -> Result<Vec<u8>> {
+pub(crate) fn zeros(size: usize) -> Result<Vec<u8>> {
     // `vec!` is much faster than `resize`, because it gets memory that is zero already. But it
     // cannot fail, so this tries first.
     let mut test = Vec::<u8>::new();

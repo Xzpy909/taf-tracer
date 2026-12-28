@@ -20,6 +20,8 @@ taf test album.taf
 taf extract album.taf -o copy               unpack everything to the folder `copy`
 taf extract album.taf Moonforge/notes.txt   unpack one file
 taf create -e album.taf Moonforge           protect it with a password
+taf create -r 5 album.taf Moonforge         add recovery data, to repair damage later
+taf repair album.taf -o repaired.taf        repair a damaged archive
 ```
  
 ## The library
@@ -42,7 +44,7 @@ let report = archive.extract("copy", &ExtractOptions::default())?;
 ```
 
 `cargo doc --open` shows the rest. The library needs Rust 1.88. It only uses
-other libraries for passwords, see below.
+other libraries for passwords and recovery data, see below.
  
 ## Profiles
  
@@ -82,6 +84,7 @@ with more data. `-b` makes these blocks smaller.
   contains. Limits on the unpacked size protect against small archives that grow enormously.
  
 - Archives can have a password, which hides the names of the files too.
+- Archives can have recovery data, which repairs them after some of the file was damaged.
  
 Files cannot be added to an archive that exists.
  
@@ -102,6 +105,30 @@ would stay in the history of the shell. The library has `WriteOptions::password`
  
 The encryption comes from the libraries of the [RustCrypto](https://github.com/RustCrypto) project.
 `src/crypt.rs` has the details.
+ 
+## Recovery data
+ 
+Disks can lose some of their data over the years. `taf create -r 5` adds recovery data with about
+5 % of the size of the archive, and `taf protect` adds it to an archive that exists. `taf test` finds
+damage, and `taf repair` writes a repaired copy. If everything could be repaired, that copy is
+exactly what the archive was before. The library has `Recovery` for all of this.
+ 
+- Recovery data does not replace a second copy on another disk. It cannot help if the whole file is
+  gone.
+- With 5 %, about 5 % of the archive can be damaged, wherever that is, also in the list of files or
+  in the recovery data. Larger archives are protected in groups of 0.5 to 1 GB, and
+  this applies to each group. So 5 % of a large archive cannot all be damaged in one place.
+- The archive is repaired in pieces of 64 KiB, or 4 KiB up to a size of 64 MiB. Each place that is
+  damaged costs a whole piece, even if it is only one bit.
+- If the file was cut off, about as much as the size of the recovery data can be missing. If bytes
+  were added or lost in more than one place, it often cannot be repaired.
+- Archives with a password can be repaired without it, and the recovery data does not say anything
+  more about the files.
+- Large archives need 1 to 1.5 GiB of memory for this.
+ 
+The Reed-Solomon code that does this comes from the library
+[reed-solomon-simd](https://github.com/AndersTrier/reed-solomon-simd). `src/recovery.rs` has the
+details.
  
 ## The format
  

@@ -9,7 +9,15 @@ const THREADS: usize = 16;
 
 /// Calls `f` for each item, in any order. The results have the order of the items.
 pub(crate) fn map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = THREADS.min(items.len() / 4);
+    map_with(THREADS.min(items.len() / 4), items, f)
+}
+
+/// Like `map`, but with this many threads.
+pub(crate) fn map_with<T: Sync, R: Send>(
+    threads: usize,
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
     if threads < 2 {
         return items.iter().map(f).collect();
     }

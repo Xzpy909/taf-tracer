@@ -261,3 +261,34 @@ fn encrypted_format_stays_the_same() {
     check(&archive, &files);
     assert!(matches!(Archive::open(&path), Err(Error::PasswordNeeded)));
 }
+
+/// The same for recovery data. The archive must also stay what it was before.
+#[test]
+fn recovery_format_stays_the_same() {
+    let files = [("notes.txt".to_owned(), text(90_000))];
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/recovery.taf");
+    let options = WriteOptions::default().profile(Profile::Fast);
+    if std::env::var_os("TAF_WRITE_DATA").is_some() {
+        let mut file = std::io::Cursor::new(pack(&files, &options));
+        Recovery::default().percent(20).add(&mut file).unwrap();
+        fs::write(&path, file.into_inner()).unwrap();
+    }
+    let good = fs::read(&path).unwrap();
+    let archive = Archive::open(&path).unwrap();
+    assert!(archive.has_recovery() && archive.recovery_size() < good.len() as u64 / 2);
+    check(&archive, &files);
+
+    let mut bad = good.clone();
+    bad[5000..9000].fill(0);
+    let mut out = std::io::Cursor::new(Vec::new());
+    let report = Recovery::default()
+        .repair(&mut std::io::Cursor::new(bad), &mut out)
+        .unwrap();
+    assert_eq!((report.damaged, report.lost), (2, 0));
+    assert!(out.into_inner() == good);
+    // New recovery data is the same too.
+    let own = good.len() - archive.recovery_size() as usize;
+    let mut file = std::io::Cursor::new(good[..own].to_vec());
+    Recovery::default().percent(20).add(&mut file).unwrap();
+    assert!(file.into_inner() == good);
+}
