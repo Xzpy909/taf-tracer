@@ -24,4 +24,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustc --version
-      - run: cargo test --locked
+      - run: cargo test --locked --no-fail-fast
+      # Only whether it still compiles. Computers that others use too are no good for measuring.
+      - run: cargo bench --locked --no-run
