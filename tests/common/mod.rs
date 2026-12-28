@@ -103,6 +103,21 @@ pub fn sound(size: usize) -> Vec<u8> {
     out
 }
 
+/// The folder `tests/data`.
+pub fn data_folder() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")
+}
+
+/// The names and data of some small JPEG pictures.
+pub fn pictures() -> Vec<(String, Vec<u8>)> {
+    ["color.jpg", "progressive.jpg", "gray.jpg"]
+        .map(|name| {
+            let data = fs::read(data_folder().join("pictures").join(name)).unwrap();
+            (name.to_owned(), data)
+        })
+        .into()
+}
+
 /// A folder for a test, which is deleted at the end.
 pub struct Folder(PathBuf);
 

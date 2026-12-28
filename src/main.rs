@@ -36,6 +36,8 @@ Options for create:
                            small     more time and memory
                            smallest  experimental, and very slow, also to unpack
   -b, --block <MiB>      How much data to pack together
+      --keep-jpeg        Pack JPEG pictures like other files. Otherwise normal, small and smallest
+                         make them about a fifth smaller. Both bring back exactly the same files.
   -e, --encrypt          Protect the archive with a password, which this asks for. Without the
                          password, nothing in the archive can be recovered.
   -r, --recovery <percent>
@@ -73,6 +75,7 @@ struct Args {
     threads: Option<usize>,
     output: Option<PathBuf>,
     encrypt: bool,
+    keep_jpeg: bool,
     recovery: Option<u32>,
     password_file: Option<PathBuf>,
     force: bool,
@@ -104,6 +107,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, Failure> {
                 let number = percent.strip_suffix('%').unwrap_or(&percent);
                 out.recovery = Some(number.parse()?);
             }
+            "--keep-jpeg" => out.keep_jpeg = true,
             "-e" | "--encrypt" => out.encrypt = true,
             "--password-file" => out.password_file = Some(value()?.into()),
             "-f" | "--force" => out.force = true,
@@ -249,6 +253,7 @@ fn create(args: &Args, archive: &str, files: &[String]) -> Result<bool, Failure>
     let recovery = args.recovery.map(|_| recovery(args)).transpose()?;
     options.password = new_password(args)?;
     options.threads = args.threads;
+    options.keep_jpeg = args.keep_jpeg;
     options.block_size = args.block.map(|b| b.saturating_mul(1 << 20));
     let start = Instant::now();
     let report = write_whole(archive, |part| {

@@ -72,6 +72,31 @@ fn changed_bytes() {
 }
 
 #[test]
+fn changed_pictures() {
+    let (names, files): (Vec<_>, Vec<_>) = pictures().into_iter().unzip();
+    let mut w = ArchiveWriter::new(Vec::new(), &WriteOptions::default()).unwrap();
+    for (name, data) in names.iter().zip(&files) {
+        w.add_file(name, &FileOptions::default(), &data[..])
+            .unwrap();
+    }
+    let good = w.finish().unwrap();
+    assert!(is_fine(good.clone(), &files));
+    let mut r = Random(4);
+    let mut unnoticed = 0;
+    for i in 0..600 {
+        let mut bad = good.clone();
+        // The start of the first picture has its sizes and codes.
+        let end = if i % 2 == 0 { bad.len() } else { 700 };
+        for _ in 0..1 + r.below(3) {
+            bad[16 + r.below(end - 16)] = r.next() as u8;
+        }
+        // Lepton has a few bytes that say nothing about the picture, such as its own version.
+        unnoticed += is_fine(bad, &files) as usize;
+    }
+    assert!(unnoticed <= 30, "{unnoticed}");
+}
+
+#[test]
 fn cut_off() {
     let files = files();
     for profile in [Profile::Fast, Profile::Normal] {
@@ -124,10 +149,10 @@ fn wrong_files() {
 
 /// The archives of `tests/data`, without and with a password and recovery data.
 fn examples() -> Vec<Vec<u8>> {
-    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let data = data_folder();
     ["fast.taf", "encrypted.taf", "recovery.taf"]
         .iter()
-        .flat_map(|name| [data.join(name), data.join("older").join(name)])
+        .flat_map(|name| ["", "version3", "older"].map(|f| data.join(f).join(name)))
         .map(|path| std::fs::read(path).unwrap())
         .collect()
 }

@@ -4,6 +4,7 @@ mod bits;
 mod fast;
 mod finder;
 mod huffman;
+mod jpeg;
 mod mix;
 mod pipeline;
 mod range;
@@ -14,6 +15,7 @@ mod window;
 
 use crate::error::{Error, Result, corrupt};
 use crate::helpers::Helpers;
+pub(crate) use jpeg::MAX_JPEG;
 
 /// How the data of a block is packed. The numbers are part of the format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +24,8 @@ pub(crate) enum Method {
     Fast = 1,
     Strong = 2,
     Mix = 3,
+    /// The block is one JPEG file.
+    Jpeg = 4,
 }
 
 impl Method {
@@ -31,14 +35,16 @@ impl Method {
             1 => Method::Fast,
             2 => Method::Strong,
             3 => Method::Mix,
+            4 => Method::Jpeg,
             _ => return corrupt("unknown method of packing"),
         })
     }
 
-    /// How much memory unpacking needs for each block, apart from its data.
-    pub(crate) fn unpack_memory(self) -> u64 {
+    /// How much memory unpacking needs for a block of this size, apart from its data.
+    pub(crate) fn unpack_memory(self, size: u64) -> u64 {
         match self {
             Method::Mix => mix::MEMORY as u64,
+            Method::Jpeg => jpeg::unpack_memory(size),
             _ => 1 << 20,
         }
     }
@@ -91,14 +97,40 @@ pub(crate) fn pack(mut data: Vec<u8>, effort: Effort, helpers: &Helpers) -> (Met
     }
 }
 
-/// Unpacks a block, which has `size` bytes.
-pub(crate) fn unpack(method: Method, data: Vec<u8>, size: usize) -> Result<Vec<u8>> {
+/// Packs a block that is one JPEG file, which can use about as much memory as other blocks with
+/// this effort. If that is not possible, it is packed like other data, or stored if it has more than
+/// `usual` bytes.
+pub(crate) fn pack_jpeg(
+    data: Vec<u8>,
+    effort: Effort,
+    usual: usize,
+    helpers: &Helpers,
+) -> (Method, Vec<u8>) {
+    if let Some(packed) = jpeg::pack(&data, effort.memory(usual as u64), helpers) {
+        return (Method::Jpeg, packed);
+    }
+    let effort = if data.len() <= usual {
+        effort
+    } else {
+        Effort::Stored
+    };
+    pack(data, effort, helpers)
+}
+
+/// Unpacks a block, which has `size` bytes. Free processors can help with some methods.
+pub(crate) fn unpack(
+    method: Method,
+    data: Vec<u8>,
+    size: usize,
+    helpers: &Helpers,
+) -> Result<Vec<u8>> {
     match method {
         Method::Stored if data.len() == size => Ok(data),
         Method::Stored => corrupt("a stored block has the wrong size"),
         Method::Fast => fast::unpack(&data, size),
         Method::Strong => strong::unpack(&data, size),
         Method::Mix => mix::unpack(&data, size),
+        Method::Jpeg => jpeg::unpack(&data, size, helpers),
     }
 }
 
@@ -107,11 +139,16 @@ pub(crate) fn unpack(method: Method, data: Vec<u8>, size: usize) -> Result<Vec<u
 pub(crate) fn zeros(size: usize) -> Result<Vec<u8>> {
     // `vec!` is much faster than `resize`, because it gets memory that is zero already. But it
     // cannot fail, so this tries first.
-    let mut test = Vec::<u8>::new();
-    test.try_reserve_exact(size)
-        .map_err(|_| Error::LimitExceeded("there is not enough memory"))?;
-    drop(test);
+    drop(empty(size)?);
     Ok(vec![0; size])
+}
+
+/// The same, but nothing is in it yet.
+fn empty(size: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(size)
+        .map_err(|_| Error::LimitExceeded("there is not enough memory"))?;
+    Ok(data)
 }
 
 /// Loads an element into the cache, because it will be needed soon. It does nothing if there is no

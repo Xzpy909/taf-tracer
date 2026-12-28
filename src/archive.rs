@@ -3,6 +3,7 @@ use crate::crypt::{self, Cipher, LOCK, Password, TAG, Use};
 use crate::entry::Entry;
 use crate::error::{Error, Result, corrupt};
 use crate::hash::hash;
+use crate::helpers::{Helpers, Running};
 use crate::index::{self, Block, FOOTER, Footer, HEADER, Packing};
 use crate::recovery;
 use std::collections::VecDeque;
@@ -65,6 +66,11 @@ impl Limits {
     }
 }
 
+/// How many blocks can wait until they are needed, and how much data, if more would be unpacked than
+/// there are processors.
+const MAX_WAITING: usize = 64;
+const MAX_WAITING_SIZE: u64 = 1 << 26;
+
 /// A block, and where it is.
 struct Place {
     block: Block,
@@ -80,6 +86,8 @@ struct Shared {
     own_len: u64,
     limits: Limits,
     threads: usize,
+    /// The processors that blocks do not use.
+    helpers: Helpers,
     cipher: Option<Cipher>,
     blocks: Vec<Place>,
     entries: Vec<Entry>,
@@ -147,8 +155,9 @@ fn unpack(
     size: u64,
     block: Option<&Block>,
     sum: u64,
+    helpers: &Helpers,
 ) -> Result<Vec<u8>> {
-    let mut data = codec::unpack(method, packed, size as usize)?;
+    let mut data = codec::unpack(method, packed, size as usize, helpers)?;
     for p in block.map(|b| &b.parts[..]).unwrap_or_default() {
         p.filter.undo(&mut data[p.start..p.end]);
     }
@@ -257,7 +266,14 @@ impl Archive {
         if packing.size > limits.max_memory.min(limits.budget(len)).min(1 << 31) {
             return Err(Error::LimitExceeded("the index is too large"));
         }
-        let data = unpack(packing.method, packed, packing.size, None, packing.hash)?;
+        let data = unpack(
+            packing.method,
+            packed,
+            packing.size,
+            None,
+            packing.hash,
+            &Helpers::default(),
+        )?;
         let (blocks, entries) = index::read(&data, limits.max_memory)?;
 
         let tag = if is_encrypted { TAG as u64 } else { 0 };
@@ -296,14 +312,16 @@ impl Archive {
         if total != start {
             return corrupt("the files do not have the same size as the blocks");
         }
+        let threads = thread::available_parallelism().map_or(1, |n| n.get());
         Ok(Archive {
             shared: Arc::new(Shared {
+                helpers: Helpers::new(threads),
                 file: Mutex::new(Box::new(reader)),
                 len: file_len,
                 own_len: len,
                 limits,
                 cipher,
-                threads: thread::available_parallelism().map_or(1, |n| n.get()),
+                threads,
                 blocks,
                 entries,
                 starts,
@@ -316,6 +334,7 @@ impl Archive {
     pub fn set_threads(&mut self, threads: usize) {
         if let Some(s) = Arc::get_mut(&mut self.shared) {
             s.threads = threads.max(1);
+            s.helpers = Helpers::new(s.threads);
         }
     }
 
@@ -355,6 +374,7 @@ impl Archive {
             current: None,
             is_free: false,
             ahead: VecDeque::new(),
+            running: Arc::default(),
         }
     }
 
@@ -404,6 +424,7 @@ pub struct Walk {
     is_free: bool,
     /// Blocks that are being unpacked because they will be needed soon.
     ahead: VecDeque<(usize, JoinHandle<Data>)>,
+    running: Arc<Running>,
     /// How much may still be unpacked.
     budget: u64,
 }
@@ -445,8 +466,8 @@ impl Walk {
         self.shared.entries.get(self.next.checked_sub(1)?)
     }
 
-    /// Starts to unpack a block in another thread.
-    fn start(&mut self, index: usize) -> Result<()> {
+    /// Starts to unpack a block in another thread, when fewer than `width` others are running.
+    fn start(&mut self, index: usize, width: usize) -> Result<()> {
         self.use_again(self.shared.blocks[index].block.size)?;
         let place = &self.shared.blocks[index];
         let tag = if self.shared.cipher.is_some() { TAG } else { 0 };
@@ -456,12 +477,15 @@ impl Walk {
             place.block.packed + tag as u64,
         )?;
         let shared = self.shared.clone();
+        let running = self.running.clone();
         let job = move || {
+            let _run = Running::wait_to_start(&running, width);
+            let _processor = shared.helpers.take_always();
             let b = &shared.blocks[index].block;
             if let Some(c) = &shared.cipher {
                 c.open(Use::Block(index as u64), &mut packed)?;
             }
-            unpack(b.method, packed, b.size, Some(b), b.hash)
+            unpack(b.method, packed, b.size, Some(b), b.hash, &shared.helpers)
         };
         self.ahead
             .push_back((index, thread::Builder::new().spawn(job)?));
@@ -471,7 +495,7 @@ impl Walk {
     /// How many blocks like this one to unpack at the same time.
     fn width(&self, index: usize) -> usize {
         let b = &self.shared.blocks[index].block;
-        let memory = b.size + b.packed + b.method.unpack_memory();
+        let memory = b.size + b.packed + b.method.unpack_memory(b.size);
         let most = self.shared.limits.max_memory / memory;
         self.shared
             .threads
@@ -491,12 +515,20 @@ impl Walk {
             Some((last, _)) => last + 1 == index,
             None => index == 0 && self.next == 1,
         };
+        // One block that takes long must not keep the others from being unpacked, so there can be
+        // more of them if they are small and there is enough memory.
+        let may_wait = |last: usize, size: u64| {
+            width == self.shared.threads && last < index + MAX_WAITING && size <= MAX_WAITING_SIZE
+        };
+        let mut size = place.block.size;
         let mut last = index;
         while last + 1 < self.shared.blocks.len()
-            && last + 1 < index + width
+            && (last + 1 < index + width
+                || may_wait(last + 1, size + self.shared.blocks[last + 1].block.size))
             && (goes_on || self.shared.blocks[last + 1].start < self.end)
         {
             last += 1;
+            size += self.shared.blocks[last].block.size;
         }
         debug_assert!(place.start <= self.pos);
         self.current = None;
@@ -505,7 +537,7 @@ impl Walk {
         }
         let first = self.ahead.back().map_or(index, |(i, _)| i + 1);
         for i in first..=last {
-            match self.start(i) {
+            match self.start(i, width) {
                 Ok(()) => {}
                 Err(e) if i == index => return Err(e),
                 // This will be reported if the block is really needed.

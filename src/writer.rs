@@ -1,11 +1,12 @@
-use crate::codec::{self, Effort};
+use crate::codec::{self, Effort, MAX_JPEG};
 use crate::crypt::{self, Cipher, Cost, LOCK, Password, Use};
 use crate::entry::{Entry, EntryKind};
 use crate::error::{Error, Result};
 use crate::filter::{Filter, Section};
 use crate::hash::hash;
-use crate::helpers::Helpers;
+use crate::helpers::{Helpers, Running};
 use crate::index::{self, Block, Footer, HEADER, MAX_BLOCK, Packing, Part};
+use crate::kind::Kind;
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -75,6 +76,10 @@ pub struct WriteOptions {
     /// How much memory to use, if one block does not need more. This can mean that fewer blocks
     /// are packed at the same time. The default is 4 GiB.
     pub max_memory: Option<u64>,
+    /// Packs JPEG pictures like all other files. Otherwise, all profiles from
+    /// [`Normal`](Profile::Normal) on make them about a fifth smaller, in a way that brings back
+    /// exactly the same file. Pictures from 64 MiB on are always packed like other files.
+    pub keep_jpeg: bool,
     /// Encrypts the archive, if there is a password. This includes the names of the files, but
     /// not the size of the archive.
     ///
@@ -87,6 +92,12 @@ impl WriteOptions {
     /// Sets [`profile`](Self::profile).
     pub fn profile(mut self, profile: Profile) -> Self {
         self.profile = profile;
+        self
+    }
+
+    /// Sets [`keep_jpeg`](Self::keep_jpeg).
+    pub fn keep_jpeg(mut self, yes: bool) -> Self {
+        self.keep_jpeg = yes;
         self
     }
 
@@ -210,10 +221,14 @@ pub struct ArchiveWriter<W: Write> {
     file_pos: u64,
     file_filters: Option<Vec<Section>>,
     is_in_file: bool,
+    /// The kind of the current file, when it is known.
+    kind: Option<Kind>,
+    keep_jpeg: bool,
     /// The processors that blocks do not use.
     helpers: Helpers,
-    /// Blocks that are being packed, in their order.
-    jobs: VecDeque<JoinHandle<Packed>>,
+    /// Blocks that are being packed or wait to be written, in their order, with their sizes.
+    jobs: VecDeque<(usize, JoinHandle<Packed>)>,
+    running: Arc<Running>,
     blocks: Vec<Block>,
     /// How many blocks there are, with those that are still being packed.
     block_count: u64,
@@ -277,7 +292,10 @@ impl<W: Write> ArchiveWriter<W> {
             file_pos: 0,
             file_filters: None,
             is_in_file: false,
+            kind: None,
+            keep_jpeg: options.keep_jpeg,
             jobs: VecDeque::new(),
+            running: Arc::default(),
             blocks: Vec::new(),
             entries: Vec::new(),
             copies: Vec::new(),
@@ -322,7 +340,7 @@ impl<W: Write> ArchiveWriter<W> {
                 }
             }
         }
-        self.end_file();
+        self.end_file()?;
         Ok(size)
     }
 
@@ -331,6 +349,11 @@ impl<W: Write> ArchiveWriter<W> {
         self.begin(path, EntryKind::File, options)?;
         self.file_start = self.data.len();
         self.is_in_file = true;
+        // The other profiles are too fast for this to be worth it.
+        self.kind = match self.profile {
+            Profile::Stored | Profile::Fastest | Profile::Fast => Some(Kind::Mixed),
+            Profile::Normal | Profile::Small | Profile::Smallest => None,
+        };
         Ok(())
     }
 
@@ -394,7 +417,7 @@ impl<W: Write> ArchiveWriter<W> {
                 "{path:?} is in the archive already"
             )));
         }
-        self.end_file();
+        self.end_file()?;
         let mut entry = Entry::new(path.to_owned(), kind);
         entry.modified = options.modified;
         entry.created = options.created;
@@ -414,21 +437,64 @@ impl<W: Write> ArchiveWriter<W> {
         // Until everything went well, this is not a complete archive.
         self.is_broken = true;
         while !data.is_empty() {
-            let n = data.len().min(self.block_size - self.data.len());
+            let end = match self.kind {
+                None => self.file_start + Kind::SMALLEST,
+                Some(Kind::Jpeg) => MAX_JPEG,
+                Some(Kind::Mixed | Kind::Packed) => self.block_size,
+            };
+            let n = data.len().min(end - self.data.len());
             self.data.extend_from_slice(&data[..n]);
             data = &data[n..];
-            if self.data.len() == self.block_size {
-                self.end_block()?;
+            if self.data.len() < end {
+                continue;
             }
+            match self.kind {
+                None => self.find_kind()?,
+                // It is too large after all.
+                Some(Kind::Jpeg) => self.kind = Some(Kind::Mixed),
+                Some(Kind::Mixed | Kind::Packed) => {}
+            }
+            self.end_full_blocks()?;
         }
         self.is_broken = false;
+        Ok(())
+    }
+
+    /// Finds out the kind of the current file, of which there is enough in `data`.
+    fn find_kind(&mut self) -> Result<()> {
+        let mut kind = Kind::of(&self.data[self.file_start..]);
+        if kind == Kind::Jpeg && self.keep_jpeg {
+            kind = Kind::Mixed;
+        }
+        if kind != Kind::Mixed {
+            // The files before it get a block without it.
+            let file = self.data.split_off(self.file_start);
+            self.is_in_file = false;
+            self.end_block()?;
+            self.is_in_file = true;
+            self.data = file;
+        }
+        self.kind = Some(kind);
+        Ok(())
+    }
+
+    /// Packs all blocks that have their full size. Until the kind of a file is known, and in
+    /// pictures, there can be more data than that.
+    fn end_full_blocks(&mut self) -> Result<()> {
+        while self.kind != Some(Kind::Jpeg) && self.data.len() >= self.block_size {
+            let rest = self.data.split_off(self.block_size);
+            self.end_block()?;
+            self.data = rest;
+        }
         Ok(())
     }
 
     /// Notes which filter to use for the part of the current file that is in this block.
     fn end_part(&mut self) {
         let part = &self.data[self.file_start..];
-        if part.is_empty() || matches!(self.profile, Profile::Stored | Profile::Fastest) {
+        let is_alone = matches!(self.kind, Some(Kind::Jpeg | Kind::Packed));
+        if part.is_empty() || is_alone || matches!(self.profile, Profile::Stored | Profile::Fastest)
+        {
             return;
         }
         let filters = self
@@ -449,13 +515,25 @@ impl<W: Write> ArchiveWriter<W> {
         self.file_pos += part.len() as u64;
     }
 
-    fn end_file(&mut self) {
+    fn end_file(&mut self) -> Result<()> {
         if self.is_in_file {
-            self.end_part();
+            let is_broken = std::mem::replace(&mut self.is_broken, true);
+            match self.kind {
+                // This is a small file.
+                None => {
+                    self.kind = Some(Kind::Mixed);
+                    self.end_full_blocks()?;
+                    self.end_part();
+                }
+                Some(Kind::Mixed) => self.end_part(),
+                Some(Kind::Jpeg | Kind::Packed) => self.end_block()?,
+            }
+            self.is_broken = is_broken;
             self.file_filters = None;
             self.file_pos = 0;
             self.is_in_file = false;
         }
+        Ok(())
     }
 
     /// Starts to pack the block in another thread.
@@ -470,22 +548,29 @@ impl<W: Write> ArchiveWriter<W> {
         let mut data = std::mem::take(&mut self.data);
         let parts = std::mem::take(&mut self.parts);
         let effort = self.profile.effort();
-        while self.jobs.len() >= self.threads {
-            self.write_block()?;
-        }
+        let kind = self.kind.filter(|_| self.is_in_file);
+        let usual = self.block_size;
+        self.wait_for_room(data.len())?;
         // No other block may ever get the same number, or the encryption would not be safe.
         let number = self.block_count;
         self.block_count += 1;
         let cipher = self.cipher.clone();
         let helpers = self.helpers.clone();
+        let job_size = data.len();
+        let run = Running::start(&self.running);
         let job = move || {
+            let _run = run;
             let _processor = helpers.take_always();
             let size = data.len() as u64;
             let hash = hash(&data);
             for p in &parts {
                 p.filter.apply(&mut data[p.start..p.end]);
             }
-            let (method, mut packed) = codec::pack(data, effort, &helpers);
+            let (method, mut packed) = match kind {
+                Some(Kind::Jpeg) => codec::pack_jpeg(data, effort, usual, &helpers),
+                Some(Kind::Packed) => codec::pack(data, Effort::Stored, &helpers),
+                Some(Kind::Mixed) | None => codec::pack(data, effort, &helpers),
+            };
             let block = Block {
                 method,
                 packed: packed.len() as u64,
@@ -498,13 +583,33 @@ impl<W: Write> ArchiveWriter<W> {
             }
             Ok((block, packed))
         };
-        self.jobs.push_back(thread::Builder::new().spawn(job)?);
+        let job = thread::Builder::new().spawn(job)?;
+        self.jobs.push_back((job_size, job));
         Ok(())
+    }
+
+    /// Waits until another block with this size can be packed.
+    ///
+    /// Blocks have to be written in their order, but one that takes long must not keep the others
+    /// from being packed. So more than `threads` of them can wait, if they are small.
+    fn wait_for_room(&mut self, size: usize) -> Result<()> {
+        loop {
+            while self.jobs.front().is_some_and(|(_, job)| job.is_finished()) {
+                self.write_block()?;
+            }
+            let waiting: usize = self.jobs.iter().map(|(size, _)| size).sum();
+            if self.jobs.len() >= self.threads && waiting + size > self.threads * self.block_size {
+                self.write_block()?;
+            } else {
+                self.running.wait_until_below(self.threads);
+                return Ok(());
+            }
+        }
     }
 
     /// Writes the next packed block when it is done.
     fn write_block(&mut self) -> Result<()> {
-        if let Some(job) = self.jobs.pop_front() {
+        if let Some((_, job)) = self.jobs.pop_front() {
             let (block, packed) = job
                 .join()
                 .unwrap_or_else(|p| std::panic::resume_unwind(p))?;
@@ -534,7 +639,7 @@ impl<W: Write> ArchiveWriter<W> {
     /// Writes the rest of the data and the list of entries, and returns the writer.
     pub fn finish(mut self) -> Result<W> {
         self.check()?;
-        self.end_file();
+        self.end_file()?;
         self.end_block()?;
         while !self.jobs.is_empty() {
             self.write_block()?;

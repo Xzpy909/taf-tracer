@@ -1,8 +1,8 @@
 [package]
 name = "taf-tracer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.99.1"
 description = "Reads and writes the Tracer Archive Format (.taf)"
 repository = "https://github.com/Xzpy909/taf-tracer"
 readme = "README.md"
@@ -28,6 +28,8 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "para
 blake2 = { version = "0.11", default-features = false }
 extract-tracer = { git = "https://github.com/Xzpy909/extract-tracer" }
 getrandom = { version = "0.4", features = ["std"] }
+# Other versions may not be able to read archives of this one, see src/codec/jpeg.rs.
+lepton_jpeg = "=0.5.9"
 reed-solomon-simd = "3.1.0"
 # Only the command uses this one.
 rpassword = "7.5.5"
