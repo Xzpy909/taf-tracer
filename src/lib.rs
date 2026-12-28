@@ -55,7 +55,6 @@ mod index;
 mod parallel;
 mod recovery;
 mod same;
-mod skip;
 mod tree;
 mod writer;
 
@@ -63,8 +62,8 @@ pub use archive::{Archive, Limits, Walk};
 pub use crypt::Password;
 pub use entry::{Entry, EntryKind};
 pub use error::{Error, Result};
-pub use extract::{ExtractOptions, ExtractReport};
+pub use extract::ExtractReport;
+pub use extract_tracer::{Existing, ExtractHandler, ExtractOptions, SkipReason, Stop};
 pub use recovery::{Recovery, RecoveryReport};
-pub use skip::SkipReason;
 pub use tree::TreeReport;
 pub use writer::{ArchiveWriter, FileOptions, Profile, WriteOptions};
