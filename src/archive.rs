@@ -114,6 +114,33 @@ fn read_vec(from: &mut dyn ReadSeek, start: u64, n: u64) -> Result<Vec<u8>> {
     }
 }
 
+/// Gives an error if the archive is too new, and not if only its version is damaged. Everything
+/// else is checked later.
+fn check_version(reader: &mut dyn ReadSeek, len: u64) -> Result<()> {
+    let head = read_vec(reader, 0, len.min((HEADER + LOCK) as u64))?;
+    let Err(e @ Error::Version(_)) = index::check_header(&head) else {
+        return Ok(());
+    };
+    // Recovery data of a later version may look different, so errors in it mean nothing here.
+    let recovery = recovery::at_end(reader).ok().flatten();
+    if recovery
+        .as_ref()
+        .is_some_and(|r| !r.has_head(&head[..HEADER]))
+    {
+        return corrupt("its start is damaged");
+    }
+    let end = recovery.map_or(len, |r| r.archive_len());
+    if let Some(start) = end.checked_sub(FOOTER as u64) {
+        let footer = read_vec(reader, start, FOOTER as u64)?;
+        if let Some(footer) = footer.first_chunk()
+            && index::has_damaged_version(&head, footer)
+        {
+            return corrupt("its start is damaged");
+        }
+    }
+    Err(e)
+}
+
 fn unpack(
     method: Method,
     packed: Vec<u8>,
@@ -185,6 +212,8 @@ impl Archive {
         limits: Limits,
     ) -> Result<Self> {
         let file_len = reader.seek(SeekFrom::End(0))?;
+        // This comes first, because only the start of an archive is the same in all versions.
+        check_version(&mut reader, file_len)?;
         let recovery = recovery::at_end(&mut reader)?;
         let len = recovery.as_ref().map_or(file_len, |r| r.archive_len());
         let header = read_vec(&mut reader, 0, len.min(HEADER as u64))?;

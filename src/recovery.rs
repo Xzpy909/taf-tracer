@@ -1042,6 +1042,28 @@ mod tests {
         assert!(out.into_inner() == good);
     }
 
+    /// A later version of the format can have the same recovery data. That is no damage.
+    #[test]
+    fn an_archive_that_is_too_new() {
+        let mut archive = crate::index::header(false).to_vec();
+        archive[8] = 99;
+        archive.extend_from_slice(&noise(30_000, 6));
+        let layout = Layout::new(archive.len() as u64, 5);
+        let mut file = Cursor::new(archive);
+        Recovery::default().add_with(&mut file, layout).unwrap();
+        let open = |data: &[u8]| {
+            let limits = crate::Limits::default();
+            crate::Archive::from_reader(Cursor::new(data.to_vec()), limits)
+                .err()
+                .unwrap()
+        };
+        let mut data = file.into_inner();
+        assert!(open(&data).is_too_new());
+        // Its recovery data says that only the version is damaged.
+        data[8] = 98;
+        assert!(matches!(open(&data), Error::Corrupt(_)));
+    }
+
     #[test]
     fn descriptions_are_checked() {
         let (good, layout) = example();
