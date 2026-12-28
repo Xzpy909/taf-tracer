@@ -26,7 +26,7 @@ aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "al
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "parallel", "zeroize"] }
 # Argon2id uses this one too.
 blake2 = { version = "0.11", default-features = false }
-extract-tracer = { git = "https://github.com/Xzpy909/extract-tracer", branch = "claude/safe-extraction" }
+extract-tracer = { git = "https://github.com/Xzpy909/extract-tracer" }
 getrandom = { version = "0.4", features = ["std"] }
 reed-solomon-simd = "3.1.0"
 # Only the command uses this one.
