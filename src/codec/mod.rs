@@ -6,9 +6,13 @@ mod finder;
 mod huffman;
 mod mix;
 mod range;
+mod rows;
 mod strong;
+mod trees;
+mod window;
 
 use crate::error::{Error, Result, corrupt};
+use crate::helpers::Helpers;
 
 /// How the data of a block is packed. The numbers are part of the format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,11 +56,11 @@ impl Effort {
     pub(crate) const FASTEST: Effort = Effort::Fast(fast::Effort { depth: 0, nice: 0 });
     pub(crate) const FAST: Effort = Effort::Fast(fast::Effort { depth: 4, nice: 48 });
     pub(crate) const NORMAL: Effort = Effort::Strong(finder::Effort {
-        depth: 12,
-        nice: 40,
+        search: finder::Search::Rows,
+        nice: 48,
     });
     pub(crate) const SMALL: Effort = Effort::Strong(finder::Effort {
-        depth: 160,
+        search: finder::Search::Trees(48),
         nice: 273,
     });
 
@@ -65,18 +69,18 @@ impl Effort {
         match self {
             Effort::Stored => block,
             Effort::Fast(_) => 6 * block + (1 << 21),
-            Effort::Strong(_) => 14 * block + (1 << 21),
+            Effort::Strong(_) => 14 * block + (1 << 23),
             Effort::Mix => 2 * block + mix::MEMORY as u64,
         }
     }
 }
 
 /// Packs the data of a block. Data that does not get smaller is stored.
-pub(crate) fn pack(mut data: Vec<u8>, effort: Effort) -> (Method, Vec<u8>) {
+pub(crate) fn pack(mut data: Vec<u8>, effort: Effort, helpers: &Helpers) -> (Method, Vec<u8>) {
     let (method, packed) = match effort {
         Effort::Stored => return (Method::Stored, data),
         Effort::Fast(e) => (Method::Fast, fast::pack(&data, e)),
-        Effort::Strong(e) => (Method::Strong, strong::pack(&data, e)),
+        Effort::Strong(e) => (Method::Strong, strong::pack(&data, e, helpers)),
         Effort::Mix => (Method::Mix, mix::pack(&mut data)),
     };
     if packed.len() < data.len() {
@@ -113,7 +117,7 @@ pub(crate) fn zeros(size: usize) -> Result<Vec<u8>> {
 /// such element.
 ///
 /// Looking things up in large tables is mostly waiting for the memory. With this, packing with
-/// `Effort::FAST` is 1.4 times as fast, and with the strong ones about 1.1 times.
+/// `Effort::FAST` is 1.4 times as fast, and with the strong ones about 1.3 times.
 #[inline(always)]
 fn prefetch<T>(table: &[T], at: usize) {
     #[cfg(target_arch = "x86_64")]

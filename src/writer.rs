@@ -4,6 +4,7 @@ use crate::entry::{Entry, EntryKind};
 use crate::error::{Error, Result};
 use crate::filter::{Filter, Section};
 use crate::hash::hash;
+use crate::helpers::Helpers;
 use crate::index::{self, Block, Footer, HEADER, MAX_BLOCK, Packing, Part};
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
@@ -63,7 +64,8 @@ impl Profile {
 pub struct WriteOptions {
     /// How to pack the data.
     pub profile: Profile,
-    /// How many blocks to pack at the same time. The default is the number of processors.
+    /// How many processors to use. The default is all of them. The archive is the same with any
+    /// number.
     pub threads: Option<usize>,
     /// How much data to pack together. The default depends on the profile, from 4 MiB to 64 MiB.
     ///
@@ -208,6 +210,8 @@ pub struct ArchiveWriter<W: Write> {
     file_pos: u64,
     file_filters: Option<Vec<Section>>,
     is_in_file: bool,
+    /// The processors that blocks do not use.
+    helpers: Helpers,
     /// Blocks that are being packed, in their order.
     jobs: VecDeque<JoinHandle<Packed>>,
     blocks: Vec<Block>,
@@ -266,6 +270,7 @@ impl<W: Write> ArchiveWriter<W> {
             profile: options.profile,
             block_size: block_size as usize,
             threads: threads.min(most as usize).max(1),
+            helpers: Helpers::new(threads),
             data: Vec::new(),
             parts: Vec::new(),
             file_start: 0,
@@ -472,13 +477,15 @@ impl<W: Write> ArchiveWriter<W> {
         let number = self.block_count;
         self.block_count += 1;
         let cipher = self.cipher.clone();
+        let helpers = self.helpers.clone();
         let job = move || {
+            let _processor = helpers.take_always();
             let size = data.len() as u64;
             let hash = hash(&data);
             for p in &parts {
                 p.filter.apply(&mut data[p.start..p.end]);
             }
-            let (method, mut packed) = codec::pack(data, effort);
+            let (method, mut packed) = codec::pack(data, effort, &helpers);
             let block = Block {
                 method,
                 packed: packed.len() as u64,
@@ -535,7 +542,9 @@ impl<W: Write> ArchiveWriter<W> {
         self.move_copies();
         let index = index::write(&self.blocks, &self.entries);
         let (size, hash) = (index.len() as u64, hash(&index));
-        let (method, mut packed) = codec::pack(index, Effort::NORMAL);
+        let processor = self.helpers.take_always();
+        let (method, mut packed) = codec::pack(index, Effort::NORMAL, &self.helpers);
+        drop(processor);
         let packing = Packing { size, hash, method };
         if let Some(c) = &self.cipher {
             packed = [&packing.to_bytes()[..], &packed].concat();

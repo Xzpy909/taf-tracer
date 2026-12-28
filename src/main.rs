@@ -55,7 +55,7 @@ Options for repair:
   -f, --force            Replace it if it exists
 
 For all commands:
-  -t, --threads <count>  How many blocks to work on at the same time
+  -t, --threads <count>  How many processors to use
       --password-file <file>
                          Read the password from a file instead of asking for it, for scripts.
                          With create, this encrypts the archive too.

@@ -9,7 +9,8 @@ use super::finder::{Effort, Finder};
 use super::range::{Coder, Decoder, Encoder};
 use super::{common_length, copy_match};
 use crate::error::{EARLY_END, Result, corrupt};
-use std::sync::LazyLock;
+use crate::helpers::Helpers;
+use std::thread;
 
 const MIN_MATCH: usize = 2;
 /// How many bytes copying may write too much.
@@ -47,16 +48,36 @@ impl Prob {
         bit
     }
 
+    #[inline(always)]
     fn price(self, bit: u32) -> u32 {
         let p = self.get();
-        PRICES[(if bit != 0 { p } else { 65536 - p }) as usize >> 7]
+        PRICES[(if bit != 0 { p } else { 65536 - p }) as usize >> 7 & 511]
     }
 }
 
 /// How many bits it takes to store something with a probability in steps of 1/512, times 64.
-static PRICES: LazyLock<[u32; 513]> = LazyLock::new(|| {
-    std::array::from_fn(|p| (-64.0 * ((p as f32 + 0.5) / 512.0).log2()).max(0.0) as u32)
-});
+static PRICES: [u32; 512] = {
+    let mut t = [0; 512];
+    let mut i = 0;
+    while i < t.len() {
+        // The probability is this divided by 1024.
+        let n = 2 * i as u64 + 1;
+        let mut log = n.ilog2();
+        // From 1 to 2, in steps of 1/2^31. The square has twice the logarithm.
+        let mut x = n << (31 - log);
+        let mut bits = 0;
+        while bits < 6 {
+            x = (x * x) >> 31;
+            let is_large = x >= 1 << 32;
+            log = log << 1 | is_large as u32;
+            x >>= is_large as u32;
+            bits += 1;
+        }
+        t[i] = 10 * BIT_PRICE - log - (n > 1) as u32;
+        i += 1;
+    }
+    t
+};
 const BIT_PRICE: u32 = 64;
 
 /// A value of `BITS` bits, from the highest bit on.
@@ -436,9 +457,20 @@ pub(crate) fn unpack(data: &[u8], size: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(crate) fn pack(data: &[u8], effort: Effort) -> Vec<u8> {
+pub(crate) fn pack(data: &[u8], effort: Effort, helpers: &Helpers) -> Vec<u8> {
+    let effort = Effort {
+        nice: effort.nice.min(LONG - 1),
+        ..effort
+    };
+    thread::scope(|scope| {
+        let finder = Finder::new(data, effort, scope, helpers);
+        pack_with(data, effort, finder)
+    })
+}
+
+fn pack_with<'s, 'a: 's>(data: &'a [u8], effort: Effort, finder: Finder<'s, '_, 'a>) -> Vec<u8> {
     let params = Params::choose(data);
-    let mut parser = Parser::new(data, effort, Model::new(params));
+    let mut parser = Parser::new(data, effort, finder, Model::new(params));
     let mut c = Encoder::new(Vec::with_capacity(data.len() / 3));
     let mut out = vec![params.to_byte()];
     let mut pos = 0;
@@ -471,7 +503,6 @@ fn literal_neighbors(data: &[u8], pos: usize, state: State, rep: u32) -> (u8, Op
 /// The cheapest known way to get to a position.
 #[derive(Clone, Copy)]
 struct Node {
-    price: u32,
     /// Where the last step started.
     from: u32,
     length: u32,
@@ -485,7 +516,6 @@ struct Node {
 }
 
 const NO_NODE: Node = Node {
-    price: u32::MAX,
     from: 0,
     length: 0,
     offset: 0,
@@ -495,15 +525,43 @@ const NO_NODE: Node = Node {
     reps: FIRST_REPS,
 };
 
-/// Finds a cheap way to store the data with matches and literals.
-struct Parser<'a> {
-    data: &'a [u8],
-    nice: usize,
-    finder: Finder<'a>,
-    model: Model,
-    nodes: Vec<Node>,
-    /// The last node that can be reached.
+/// The positions that the parser looks at.
+struct Nodes {
+    /// The lowest known price for each one, or `u32::MAX`.
+    prices: Vec<u32>,
+    ways: Vec<Node>,
+    /// The last one that can be reached.
     end: usize,
+}
+
+impl Nodes {
+    #[inline(always)]
+    fn offer(
+        &mut self,
+        to: usize,
+        price: u32,
+        from: usize,
+        step: (usize, u32),
+        first: (usize, u32),
+    ) {
+        if price < self.prices[to] {
+            self.prices[to] = price;
+            self.end = self.end.max(to);
+            let n = &mut self.ways[to];
+            n.from = from as u32;
+            (n.length, n.offset) = (step.0 as u32, step.1);
+            (n.first_length, n.first_offset) = (first.0 as u32, first.1);
+        }
+    }
+}
+
+/// Finds a cheap way to store the data with matches and literals.
+struct Parser<'s, 'e, 'a> {
+    data: &'a [u8],
+    effort: Effort,
+    finder: Finder<'s, 'e, 'a>,
+    model: Model,
+    nodes: Nodes,
     matches: Vec<(u32, u32)>,
     /// The result, from the last step to the first one.
     steps: Vec<(usize, u32)>,
@@ -516,16 +574,18 @@ struct Parser<'a> {
     align_prices: [u32; 16],
 }
 
-impl<'a> Parser<'a> {
-    fn new(data: &'a [u8], effort: Effort, model: Model) -> Self {
-        let nice = effort.nice.min(LONG - 1);
+impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
+    fn new(data: &'a [u8], effort: Effort, finder: Finder<'s, 'e, 'a>, model: Model) -> Self {
         Parser {
             data,
-            nice,
-            finder: Finder::new(data, Effort { nice, ..effort }),
+            effort,
+            finder,
             model,
-            nodes: vec![NO_NODE; AHEAD + 2 * LONG + 2],
-            end: 0,
+            nodes: Nodes {
+                prices: vec![u32::MAX; AHEAD + 2 * LONG + 2],
+                ways: vec![NO_NODE; AHEAD + 2 * LONG + 2],
+                end: 0,
+            },
             matches: Vec::new(),
             steps: Vec::new(),
             next_update: 0,
@@ -590,31 +650,32 @@ impl<'a> Parser<'a> {
             }
     }
 
+    /// Tries a literal and a match with the previous distance after another step. Often only one
+    /// byte is different, and this finds a way that is better only when it is taken as a whole.
     #[inline(always)]
-    fn offer(
+    fn offer_after(
         &mut self,
-        to: usize,
+        pos: usize,
+        node: usize,
         price: u32,
-        from: usize,
-        step: (usize, u32),
+        before: (State, [u32; 4]),
         first: (usize, u32),
     ) {
-        while self.end < to {
-            self.end += 1;
-            self.nodes[self.end].price = u32::MAX;
-        }
-        let n = &mut self.nodes[to];
-        if price < n.price {
-            n.price = price;
-            n.from = from as u32;
-            (n.length, n.offset) = (step.0 as u32, step.1);
-            (n.first_length, n.first_offset) = (first.0 as u32, first.1);
+        let data = self.data;
+        let distance = match first.1 {
+            LITERAL => before.1[0],
+            rep @ 0..NEW => before.1[rep as usize],
+            new => new - NEW,
+        };
+        let at = pos + first.0 + 1;
+        // Mostly this is all.
+        if at + 2 <= data.len() && data[at..at + 2] == data[at - distance as usize..][..2] {
+            self.offer_long_after(pos, node, price, before, first);
         }
     }
 
-    /// Tries a literal and a match with the previous distance after another step. Often only one
-    /// byte is different, and this finds a way that is better only when it is taken as a whole.
-    fn offer_after(
+    #[inline(never)]
+    fn offer_long_after(
         &mut self,
         pos: usize,
         node: usize,
@@ -626,10 +687,7 @@ impl<'a> Parser<'a> {
         let mid = pos + first.0;
         let rep_at = |r: u32| mid + 1 - r as usize;
         advance(&mut state, &mut reps, first.0, first.1);
-        if mid + 3 > data.len() || data[mid + 1..mid + 3] != data[rep_at(reps[0])..][..2] {
-            return;
-        }
-        let end = data.len().min(mid + 1 + self.nice);
+        let end = data.len().min(mid + 1 + self.effort.nice);
         let n = common_length(data, rep_at(reps[0]), mid + 1, end);
         let (previous, other) = literal_neighbors(data, mid, state, reps[0]);
         let price = price
@@ -637,7 +695,8 @@ impl<'a> Parser<'a> {
             + self.model.literal_price(previous, other, data[mid]);
         let at = self.model.position(mid + 1);
         let price = price + self.rep_price(after_literal(state), at, 0) + self.rep_prices[at][n];
-        self.offer(node + first.0 + 1 + n, price, node, (n, 0), first);
+        self.nodes
+            .offer(node + first.0 + 1 + n, price, node, (n, 0), first);
     }
 
     /// Finds the steps from `start` on, and puts them into `steps`.
@@ -648,9 +707,9 @@ impl<'a> Parser<'a> {
             self.update_prices();
         }
         self.steps.clear();
-        self.end = 0;
-        self.nodes[0] = Node {
-            price: 0,
+        self.nodes.end = 0;
+        self.nodes.prices[0] = 0;
+        self.nodes.ways[0] = Node {
             state,
             reps,
             ..NO_NODE
@@ -658,21 +717,26 @@ impl<'a> Parser<'a> {
         let mut cur = 0;
         loop {
             if cur > 0 {
-                if cur == self.end || cur >= AHEAD {
+                if cur == self.nodes.end || cur >= AHEAD {
                     break;
+                }
+                // If the next position costs no more, a good way hardly ever goes through this one.
+                if self.nodes.prices[cur + 1] <= self.nodes.prices[cur] {
+                    cur += 1;
+                    continue;
                 }
                 self.arrive(cur);
             }
             if let Some(long) = self.offer_all(start + cur, cur) {
                 self.steps.push(long);
-                self.finder.skip(long.0 - 1);
                 break;
             }
             cur += 1;
         }
         debug_assert!(start + cur <= data.len());
+        self.nodes.prices[..=self.nodes.end].fill(u32::MAX);
         while cur > 0 {
-            let n = &self.nodes[cur];
+            let n = &self.nodes.ways[cur];
             self.steps.push((n.length as usize, n.offset));
             if n.first_length > 0 {
                 self.steps.push((1, LITERAL));
@@ -684,12 +748,13 @@ impl<'a> Parser<'a> {
 
     /// Finds out the state at a node, now that the best way to it is known.
     fn arrive(&mut self, cur: usize) {
-        let n = self.nodes[cur];
+        let ways = &mut self.nodes.ways;
+        let n = ways[cur];
         let Node {
             mut state,
             mut reps,
             ..
-        } = self.nodes[n.from as usize];
+        } = ways[n.from as usize];
         if n.first_length > 0 {
             advance(
                 &mut state,
@@ -700,21 +765,20 @@ impl<'a> Parser<'a> {
             advance(&mut state, &mut reps, 1, LITERAL);
         }
         advance(&mut state, &mut reps, n.length as usize, n.offset);
-        self.nodes[cur].state = state;
-        self.nodes[cur].reps = reps;
+        ways[cur].state = state;
+        ways[cur].reps = reps;
     }
 
     /// Tries all steps from a node on. If one is so long that it should be taken anyway, this
     /// returns only that.
     fn offer_all(&mut self, pos: usize, cur: usize) -> Option<(usize, u32)> {
         let data = self.data;
-        let Node {
-            price, state, reps, ..
-        } = self.nodes[cur];
+        let price = self.nodes.prices[cur];
+        let Node { state, reps, .. } = self.nodes.ways[cur];
         let mut matches = std::mem::take(&mut self.matches);
-        self.finder.find(&mut matches);
+        self.finder.find(pos, &mut matches);
         let left = data.len() - pos;
-        let limit = left.min(self.nice);
+        let limit = left.min(self.effort.nice);
 
         let mut rep_lengths = [0; 4];
         for (n, &r) in rep_lengths.iter_mut().zip(&reps) {
@@ -725,10 +789,10 @@ impl<'a> Parser<'a> {
         }
         let mut long = rep_lengths
             .iter()
-            .position(|n| *n == self.nice)
+            .position(|n| *n == self.effort.nice)
             .map(|i| i as u32);
         if let (None, Some(&(n, d))) = (long, matches.last())
-            && n as usize == self.nice
+            && n as usize == self.effort.nice
         {
             long = Some(d + NEW);
         }
@@ -748,7 +812,8 @@ impl<'a> Parser<'a> {
         let (previous, other) = literal_neighbors(data, pos, state, reps[0]);
         let literal =
             price + is_match.price(0) + self.model.literal_price(previous, other, data[pos]);
-        self.offer(cur + 1, literal, cur, (1, LITERAL), (0, 0));
+        self.nodes
+            .offer(cur + 1, literal, cur, (1, LITERAL), (0, 0));
         let is_rep = self.model.is_rep[s];
         if rep_lengths[0] > 0 {
             let short = price
@@ -756,7 +821,7 @@ impl<'a> Parser<'a> {
                 + is_rep.price(1)
                 + self.model.is_not_rep0[s].price(0)
                 + self.model.is_long_rep0[s][at].price(0);
-            self.offer(cur + 1, short, cur, (1, 0), (0, 0));
+            self.nodes.offer(cur + 1, short, cur, (1, 0), (0, 0));
         } else if reps[0] as usize <= pos {
             self.offer_after(pos, cur, literal, (state, reps), (1, LITERAL));
         }
@@ -765,9 +830,9 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let base = price + self.rep_price(state, at, i as u32);
-            for n in MIN_MATCH..=n {
-                let p = base + self.rep_prices[at][n];
-                self.offer(cur + n, p, cur, (n, i as u32), (0, 0));
+            for (n, p) in (MIN_MATCH..=n).zip(&self.rep_prices[at][MIN_MATCH..]) {
+                self.nodes
+                    .offer(cur + n, base + p, cur, (n, i as u32), (0, 0));
             }
             let p = base + self.rep_prices[at][n];
             self.offer_after(pos, cur, p, (state, reps), (n, i as u32));
@@ -776,14 +841,20 @@ impl<'a> Parser<'a> {
         let mut n = MIN_MATCH;
         for &(longest, d) in &matches {
             let longest = longest as usize;
-            while n <= longest {
+            let step = |n| (n, d + NEW);
+            // Only the shortest lengths make a difference for the price of the distance.
+            while n < longest.min(MIN_MATCH + 3) {
                 let p = base + self.match_prices[at][n] + self.distance_price(n, d - 1);
-                self.offer(cur + n, p, cur, (n, d + NEW), (0, 0));
-                if n == longest {
-                    self.offer_after(pos, cur, p, (state, reps), (n, d + NEW));
-                }
+                self.nodes.offer(cur + n, p, cur, step(n), (0, 0));
                 n += 1;
             }
+            let base = base + self.distance_price(longest, d - 1);
+            for (n, p) in (n..=longest).zip(&self.match_prices[at][n..]) {
+                self.nodes.offer(cur + n, base + p, cur, step(n), (0, 0));
+            }
+            let p = base + self.match_prices[at][longest];
+            self.offer_after(pos, cur, p, (state, reps), step(longest));
+            n = longest + 1;
         }
         self.matches = matches;
         None
