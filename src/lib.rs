@@ -51,6 +51,7 @@ mod error;
 mod extract;
 mod filter;
 mod hash;
+mod helpers;
 mod index;
 mod parallel;
 mod recovery;

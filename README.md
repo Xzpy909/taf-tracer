@@ -64,21 +64,24 @@ other libraries for passwords, recovery data and finding files that are the same
 | `small` | archives that are kept for long | the same, with a longer search and larger blocks |
 | `smallest` | experiments | context mixing: many models guess each bit, and small neural networks weigh them |
  
-Here is how they compare to 7-Zip 23.01, on a computer with four slow processors. The sizes are in
-percent of the original, and the times in seconds, for packing and unpacking.
+Here is how they compare to 7-Zip 26.06, on a Linux computer with four slow processors. The sizes
+are in percent of the original, and the times in seconds, for packing and unpacking. The mixed files
+are the first nine files of `cargo bench`, the source code is 4300 small files, and the programs are
+libraries and commands of Linux.
  
-| | Program, 17 MB | | Source code, 32 MB | | Text, 32 MB | |
+| | Mixed files, 86 MB | | Source code, 43 MB | | Programs, 63 MB | |
 |---|---|---|---|---|---|---|
-| `fastest` | 34.2 % | 0.05 / 0.02 | 18.1 % | 0.07 / 0.02 | 17.3 % | 0.06 / 0.02 |
-| `fast` | 26.7 % | 0.2 / 0.03 | 13.3 % | 0.2 / 0.02 | 14.1 % | 0.1 / 0.03 |
-| `normal` | 20.9 % | 6.6 / 0.3 | 11.0 % | 5.4 / 0.2 | 12.1 % | 4.9 / 0.2 |
-| `small` | 20.5 % | 10 / 0.3 | 10.0 % | 19 / 0.2 | 11.1 % | 12 / 0.3 |
-| `smallest` | 17.4 % | 39 / 40 | 7.5 % | 57 / 57 | 9.2 % | 66 / 68 |
-| 7z `-mx5` | 23.4 % | 4.2 / 0.3 | 10.7 % | 8.0 / 0.2 | 11.5 % | 5.1 / 0.2 |
-| 7z `-mx9` | 23.1 % | 4.4 / 0.2 | 10.2 % | 9.6 / 0.3 | 11.3 % | 6.1 / 0.2 |
+| `fastest` | 41.6 % | 0.2 / 0.05 | 20.3 % | 0.1 / 0.08 | 40.1 % | 0.1 / 0.05 |
+| `fast` | 35.9 % | 0.5 / 0.07 | 15.7 % | 0.3 / 0.08 | 33.1 % | 0.3 / 0.09 |
+| `normal` | 29.7 % | 4.6 / 0.9 | 13.1 % | 1.9 / 0.3 | 26.6 % | 2.9 / 0.6 |
+| `small` | 28.9 % | 11 / 1.7 | 12.1 % | 5.1 / 0.4 | 25.2 % | 9.7 / 1.1 |
+| `smallest` | 24.2 % | 129 / 176 | 8.8 % | 65 / 65 | 21.7 % | 119 / 123 |
+| 7z `-mx5` | 29.7 % | 16 / 1.2 | 12.5 % | 7.4 / 0.3 | 25.4 % | 14 / 0.8 |
+| 7z `-mx9` | 29.5 % | 18 / 1.2 | 12.2 % | 8.9 / 0.3 | 24.1 % | 14 / 0.7 |
  
-`small` and `smallest` use one processor for each 64 MiB of data, so they only get faster than this
-with more data. `-b` makes these blocks smaller.
+With `normal` and `small`, processors without a block of their own help with the others. `smallest`
+uses one processor for each 64 MiB of data, so it only gets faster than this with more data. `-b`
+makes these blocks smaller.
  
 ### Measuring changes
  

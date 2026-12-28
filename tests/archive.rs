@@ -73,8 +73,14 @@ fn all_profiles() {
 #[test]
 fn threads_do_not_change_the_archive() {
     let files = samples();
-    for profile in [Profile::Fastest, Profile::Normal] {
-        let options = WriteOptions::default().profile(profile).block_size(100_000);
+    for (profile, size) in [
+        (Profile::Fastest, 100_000),
+        (Profile::Normal, 100_000),
+        // With fewer blocks than threads, the others help.
+        (Profile::Normal, 1 << 24),
+        (Profile::Small, 1 << 24),
+    ] {
+        let options = WriteOptions::default().profile(profile).block_size(size);
         let one = pack(&files, &options.clone().threads(1));
         assert!(one == pack(&files, &options.clone().threads(7)));
         assert!(one == pack(&files, &options.max_memory(1)));
