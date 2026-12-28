@@ -1,13 +1,14 @@
 //! The command `taf`, which makes and unpacks archives.
 
 use std::collections::HashSet;
-use std::io::{self, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 use taf_tracer::{
-    Archive, ArchiveWriter, EntryKind, Error, ExtractOptions, Limits, Password, Profile,
-    WriteOptions,
+    Archive, ArchiveWriter, EntryKind, Error, ExtractOptions, Limits, Password, Profile, Recovery,
+    RecoveryReport, WriteOptions,
 };
 
 const HELP: &str = "\
@@ -17,8 +18,13 @@ taf create [options] <archive> <files and folders...>
 taf extract [options] <archive> [paths in the archive...]
 taf list <archive>
 taf test <archive>
+taf protect [options] <archive>
+taf repair -o <repaired archive> <archive>
 
 The first letter of a command is enough, or x for extract.
+
+`protect` adds recovery data to an archive, or replaces the one it has. `repair` uses it to write a
+repaired copy of a damaged archive, and does not need the password.
 
 Options for create:
   -p, --profile <name>   How small the archive should be:
@@ -31,11 +37,22 @@ Options for create:
   -b, --block <MiB>      How much data to pack together
   -e, --encrypt          Protect the archive with a password, which this asks for. Without the
                          password, nothing in the archive can be recovered.
+  -r, --recovery <percent>
+                         Add recovery data of this size, from 1 to 100 % of the archive. It can
+                         repair about as much damage. 5 is a good choice.
   -f, --force            Replace the archive if it exists
 
 Options for extract:
   -o, --output <folder>  Where to unpack to. The default is the current folder.
   -f, --force            Replace files that exist
+
+Options for protect:
+  -r, --recovery <percent>
+                         The size of the recovery data. The default is 5.
+
+Options for repair:
+  -o, --output <file>    Where to write the repaired archive
+  -f, --force            Replace it if it exists
 
 For all commands:
   -t, --threads <count>  How many blocks to work on at the same time
@@ -55,6 +72,7 @@ struct Args {
     threads: Option<usize>,
     output: Option<PathBuf>,
     encrypt: bool,
+    recovery: Option<u32>,
     password_file: Option<PathBuf>,
     force: bool,
     no_limits: bool,
@@ -80,6 +98,11 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, Failure> {
             "-b" | "--block" => out.block = Some(value()?.parse()?),
             "-t" | "--threads" => out.threads = Some(value()?.parse()?),
             "-o" | "--output" => out.output = Some(value()?.into()),
+            "-r" | "--recovery" => {
+                let percent = value()?;
+                let number = percent.strip_suffix('%').unwrap_or(&percent);
+                out.recovery = Some(number.parse()?);
+            }
             "-e" | "--encrypt" => out.encrypt = true,
             "--password-file" => out.password_file = Some(value()?.into()),
             "-f" | "--force" => out.force = true,
@@ -170,6 +193,43 @@ fn new_password(args: &Args) -> Result<Option<Password>, Failure> {
     Ok(Some(password))
 }
 
+fn recovery(args: &Args) -> Result<Recovery, Failure> {
+    let mut recovery = Recovery::default();
+    recovery.threads = args.threads;
+    if let Some(percent) = args.recovery {
+        if !(1..=100).contains(&percent) {
+            return Err("the size of the recovery data must be from 1 to 100 percent".into());
+        }
+        recovery.percent = percent;
+    }
+    Ok(recovery)
+}
+
+/// Lets `write` make a file with another name first, so that only a complete one gets this name.
+fn write_whole<T>(
+    path: &Path,
+    write: impl FnOnce(&Path) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let result = write(&part).and_then(|r| {
+        std::fs::rename(&part, path)?;
+        Ok(r)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
+/// Makes a file that can also be read.
+fn new_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(true);
+    options.open(path)
+}
+
 /// Returns whether everything was added.
 fn create(args: &Args, archive: &str, files: &[String]) -> Result<bool, Failure> {
     if files.is_empty() {
@@ -184,26 +244,14 @@ fn create(args: &Args, archive: &str, files: &[String]) -> Result<bool, Failure>
         .into());
     }
     let mut options = WriteOptions::default().profile(args.profile);
+    let recovery = args.recovery.map(|_| recovery(args)).transpose()?;
     options.password = new_password(args)?;
     options.threads = args.threads;
     options.block_size = args.block.map(|b| b.saturating_mul(1 << 20));
-    // Only a complete archive gets the right name.
-    let mut part = archive.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
     let start = Instant::now();
-    let result = fill(&options, &part, archive, files);
-    let result = result.and_then(|r| {
-        std::fs::rename(&part, archive)?;
-        Ok(r)
-    });
-    let (count, bytes, complete) = match result {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            return Err(e);
-        }
-    };
+    let (count, bytes, complete) = write_whole(archive, |part| {
+        fill(&options, recovery.as_ref(), part, archive, files)
+    })?;
     let packed = std::fs::metadata(archive)?.len();
     println!(
         "{count} files, {} -> {} ({:.1} %) in {:.1} s",
@@ -217,11 +265,12 @@ fn create(args: &Args, archive: &str, files: &[String]) -> Result<bool, Failure>
 
 fn fill(
     options: &WriteOptions,
+    recovery: Option<&Recovery>,
     part: &Path,
     archive: &Path,
     files: &[String],
 ) -> Result<(u64, u64, bool), Failure> {
-    let mut writer = ArchiveWriter::create(part, options)?;
+    let mut writer = ArchiveWriter::new(new_file(part)?, options)?;
     // The archive must not become a part of itself.
     let own = [part, archive].map(|p| p.canonicalize().ok());
     let is_own = |p: &Path| {
@@ -242,8 +291,21 @@ fn fill(
             complete = false;
         }
     }
-    writer.finish()?;
+    let mut file = writer.finish()?;
+    if let Some(r) = recovery {
+        r.add(&mut file)?;
+    }
     Ok((count, bytes, complete))
+}
+
+/// What to do about an error.
+fn hint(e: &Error) -> &'static str {
+    match e {
+        Error::Corrupt(_) | Error::Checksum => {
+            "\nIf the archive has recovery data, `taf repair` may be able to fix this."
+        }
+        _ => "",
+    }
 }
 
 fn open(args: &Args, archive: &str) -> Result<Archive, Failure> {
@@ -252,7 +314,7 @@ fn open(args: &Args, archive: &str) -> Result<Archive, Failure> {
     } else {
         Limits::default()
     };
-    let failed = |e: Error| format!("{archive}: {e}");
+    let failed = |e: Error| format!("{archive}: {e}{}", hint(&e));
     let with = |p: &Password| Archive::open_with_password(archive, p, limits.clone());
     let mut opened = match &args.password_file {
         Some(path) => with(&read_password(path)?),
@@ -331,11 +393,16 @@ fn list(args: &Args, archive: &str) -> Result<bool, Failure> {
     }
     writeln!(
         out,
-        "{count} files, {}, packed to {}{}",
+        "{count} files, {}, packed to {}{}{}",
         size(bytes),
         size(archive.packed_size()),
         if archive.is_encrypted() {
             ", encrypted"
+        } else {
+            ""
+        },
+        if archive.has_recovery() {
+            ", with recovery data"
         } else {
             ""
         }
@@ -344,8 +411,8 @@ fn list(args: &Args, archive: &str) -> Result<bool, Failure> {
     Ok(true)
 }
 
-fn test(args: &Args, archive: &str) -> Result<bool, Failure> {
-    let archive = open(args, archive)?;
+/// Reads all files of an archive. Returns whether they are fine.
+fn test_files(archive: &Archive) -> bool {
     let mut walk = archive.walk();
     let (mut good, mut bad) = (0, 0);
     while let Some(e) = walk.next_entry() {
@@ -362,7 +429,126 @@ fn test(args: &Args, archive: &str) -> Result<bool, Failure> {
         }
     }
     println!("{good} files are fine, {bad} are damaged");
-    Ok(bad == 0)
+    bad == 0
+}
+
+fn test(args: &Args, path: &str) -> Result<bool, Failure> {
+    let recovery = recovery(args)?;
+    let archive = match open(args, path) {
+        Ok(a) => a,
+        Err(e) => {
+            // It may still be possible to repair it.
+            if let Ok(report) = recovery.check(&mut File::open(path)?)
+                && !report.is_fine()
+            {
+                println!("{}", describe(&report));
+            }
+            return Err(e);
+        }
+    };
+    let mut is_fine = test_files(&archive);
+    if archive.has_recovery() {
+        let report = recovery.check(&mut File::open(path)?)?;
+        println!("{}", describe(&report));
+        is_fine &= report.is_fine();
+    }
+    Ok(is_fine)
+}
+
+fn describe(report: &RecoveryReport) -> String {
+    if report.is_fine() {
+        return "the recovery data is fine".into();
+    }
+    let what = if report.damaged == 0 {
+        "only a part of the recovery data is damaged".into()
+    } else {
+        format!(
+            "{} of {} pieces of {} are damaged",
+            report.damaged,
+            report.pieces,
+            size(report.piece_size)
+        )
+    };
+    if report.is_repairable() {
+        format!("{what}, and `taf repair` can repair everything")
+    } else {
+        format!("{what}, and {} of them are too many to repair", report.lost)
+    }
+}
+
+fn protect(args: &Args, path: &str) -> Result<bool, Failure> {
+    let recovery = recovery(args)?;
+    let archive = open(args, path)?;
+    // Recovery data would keep damage that is there already.
+    if !test_files(&archive) {
+        return Err(format!("{path} is damaged, so this did not change it").into());
+    }
+    let start = Instant::now();
+    // If this is a link, it should stay one.
+    let path = Path::new(path).canonicalize()?;
+    let mut from = File::open(&path)?;
+    let (old, new) = write_whole(&path, |part| {
+        let mut out = new_file(part)?;
+        let old = archive.packed_size() - archive.recovery_size();
+        let copied = io::copy(&mut (&mut from).take(old), &mut out)?;
+        if copied != old {
+            return Err("the archive has changed".into());
+        }
+        recovery.add(&mut out)?;
+        out.set_permissions(from.metadata()?.permissions())?;
+        // On Windows, a file that is open cannot be replaced.
+        drop((archive, from));
+        Ok((old, out.metadata()?.len()))
+    })?;
+    println!(
+        "added {} of recovery data ({:.1} %) in {:.1} s",
+        size(new - old),
+        (new - old) as f64 * 100.0 / old as f64,
+        start.elapsed().as_secs_f64()
+    );
+    Ok(true)
+}
+
+fn repair(args: &Args, path: &str) -> Result<bool, Failure> {
+    let recovery = recovery(args)?;
+    let Some(to) = &args.output else {
+        return Err("-o must say where to write the repaired archive".into());
+    };
+    // Even if this goes wrong, the damaged archive must stay as it is.
+    if to
+        .canonicalize()
+        .is_ok_and(|t| Path::new(path).canonicalize().is_ok_and(|p| p == t))
+    {
+        return Err("the repaired archive needs another name than the damaged one".into());
+    }
+    if !args.force && to.exists() {
+        return Err(format!("{} exists already. Use -f to replace it.", to.display()).into());
+    }
+    let failed = |e: Error| format!("{path}: {e}");
+    let mut from = File::open(path).map_err(|e| failed(e.into()))?;
+    let report = recovery.check(&mut from).map_err(failed)?;
+    if report.is_fine() {
+        println!("nothing is damaged, so there is no need for a repaired archive");
+        return Ok(true);
+    }
+    let report = write_whole(to, |part| {
+        Ok(recovery.repair(&mut from, &mut new_file(part)?)?)
+    })?;
+    if report.is_repairable() {
+        println!(
+            "repaired everything ({} of {} pieces were damaged)",
+            report.damaged, report.pieces
+        );
+    } else {
+        eprintln!(
+            "{} of {} damaged pieces are too many to repair. {} has the rest, and `taf test` \
+             shows which files are fine.",
+            report.lost,
+            report.damaged,
+            to.display()
+        );
+    }
+    Ok(report.is_repairable())
 }
 
 fn run() -> Result<bool, Failure> {
@@ -383,6 +569,8 @@ fn run() -> Result<bool, Failure> {
         ["extract" | "e" | "x", archive, ..] => extract(&args, archive, &args.words[2..]),
         ["list" | "l", archive] => list(&args, archive),
         ["test" | "t", archive] => test(&args, archive),
+        ["protect" | "p", archive] => protect(&args, archive),
+        ["repair" | "r", archive] => repair(&args, archive),
         _ => Err("this is not a complete command. `taf help` shows what there is.".into()),
     }
 }
@@ -397,7 +585,8 @@ fn main() -> ExitCode {
             if io.is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe) {
                 return ExitCode::SUCCESS;
             }
-            eprintln!("taf: {e}");
+            let hint = e.downcast_ref().map_or("", hint);
+            eprintln!("taf: {e}{hint}");
             ExitCode::from(2)
         }
     }
