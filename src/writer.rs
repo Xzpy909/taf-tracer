@@ -27,6 +27,10 @@ pub enum Profile {
     Fastest,
     /// Fast, but smaller than `Fastest`, and just as fast to unpack.
     Fast,
+    /// For games and other programs that read single files all the time. It packs like `Fast`,
+    /// but each file on its own and in small blocks, so that nothing else has to be unpacked to
+    /// read it. [`Archive::read_entry`](crate::Archive::read_entry) does that.
+    Game,
     /// Good for most files.
     #[default]
     Normal,
@@ -42,7 +46,7 @@ impl Profile {
         match self {
             Profile::Stored => Effort::Stored,
             Profile::Fastest => Effort::FASTEST,
-            Profile::Fast => Effort::FAST,
+            Profile::Fast | Profile::Game => Effort::FAST,
             Profile::Normal => Effort::NORMAL,
             Profile::Small => Effort::SMALL,
             Profile::Smallest => Effort::Mix,
@@ -53,6 +57,7 @@ impl Profile {
         match self {
             Profile::Stored | Profile::Fastest => 1 << 22,
             Profile::Fast => 1 << 23,
+            Profile::Game => 1 << 18,
             Profile::Normal => 1 << 24,
             Profile::Small | Profile::Smallest => 1 << 26,
         }
@@ -68,7 +73,8 @@ pub struct WriteOptions {
     /// How many processors to use. The default is all of them. The archive is the same with any
     /// number.
     pub threads: Option<usize>,
-    /// How much data to pack together. The default depends on the profile, from 4 MiB to 64 MiB.
+    /// How much data to pack together. The default depends on the profile, from 4 MiB to 64 MiB,
+    /// or 256 KiB for [`Game`](Profile::Game).
     ///
     /// Larger blocks make the archive smaller, but use more memory, and it takes longer to read
     /// a single file.
@@ -202,9 +208,9 @@ type Packed = Result<(Block, Vec<u8>)>;
 /// # }
 /// ```
 ///
-/// Files are packed together with those before them. So the archive is smaller if similar files
-/// are next to each other. [`add_tree`](Self::add_tree) sorts them by itself. It also stores files
-/// with the same data only once, however far they are from each other.
+/// Files are packed together with those before them, except with [`Profile::Game`]. So the archive
+/// is smaller if similar files are next to each other. [`add_tree`](Self::add_tree) sorts them by
+/// itself. It also stores files with the same data only once, however far they are from each other.
 ///
 /// Without [`finish`](Self::finish), the archive has no list of its entries, and cannot be read.
 pub struct ArchiveWriter<W: Write> {
@@ -351,7 +357,7 @@ impl<W: Write> ArchiveWriter<W> {
         self.is_in_file = true;
         // The other profiles are too fast for this to be worth it.
         self.kind = match self.profile {
-            Profile::Stored | Profile::Fastest | Profile::Fast => Some(Kind::Mixed),
+            Profile::Stored | Profile::Fastest | Profile::Fast | Profile::Game => Some(Kind::Mixed),
             Profile::Normal | Profile::Small | Profile::Smallest => None,
         };
         Ok(())
@@ -525,6 +531,7 @@ impl<W: Write> ArchiveWriter<W> {
                     self.end_full_blocks()?;
                     self.end_part();
                 }
+                Some(Kind::Mixed) if self.profile == Profile::Game => self.end_block()?,
                 Some(Kind::Mixed) => self.end_part(),
                 Some(Kind::Jpeg | Kind::Packed) => self.end_block()?,
             }

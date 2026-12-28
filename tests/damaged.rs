@@ -41,7 +41,7 @@ fn is_fine(data: Vec<u8>, files: &[Vec<u8>]) -> bool {
 #[test]
 fn changed_bytes() {
     let files = files();
-    for profile in PROFILES {
+    for profile in PROFILES.into_iter().chain([Profile::Game]) {
         let good = pack(profile);
         assert!(is_fine(good.clone(), &files));
         let mut r = Random(1);

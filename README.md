@@ -62,6 +62,7 @@ below, and
 | `stored` | files that are packed already | not packed |
 | `fastest` | moving many files | matches and Huffman codes |
 | `fast` | daily backups | the same, with a better search |
+| `game` | games, and programs that read single files all the time | like `fast`, but each file has small blocks of its own |
 | `normal` | most files | matches and arithmetic coding, like LZMA |
 | `small` | archives that are kept for long | the same, with a longer search and larger blocks |
 | `smallest` | experiments | context mixing: many models guess each bit, and small neural networks weigh them |
@@ -119,6 +120,27 @@ On the same computer as above, with sizes in percent and seconds for packing:
 `taf create --keep-jpeg` packs JPEG pictures like other files. The packing comes from the library
 [lepton_jpeg](https://github.com/microsoft/lepton_jpeg_rust), and `src/codec/jpeg.rs` has the
 details.
+ 
+## Games
+ 
+Most profiles pack many files together, so all of them have to be unpacked to read one. `game` packs
+each file on its own, in blocks of 256 KiB, for programs that keep an archive open and load single
+files from it. `Archive::read_entry` does that, and several threads can call it at the same time.
+ 
+Here are 4578 files of a free game with 419 MB, mostly textures, meshes, sounds and XML. The
+computer is the same as above, and the archives were in memory already. The level is 500 files from
+all over the archive, read with four threads for `game`, and with `Archive::walk` for `fast`.
+ 
+| | Size | One file, typical | One file, slowest 5 % | A level of 47 MB |
+|---|---|---|---|---|
+| `fast` | 53.7 % | 9 ms | from 16 ms | 210 ms |
+| `game` | 56.0 % | 0.02 ms | from 0.7 ms | 25 ms |
+| Zstandard 3, each file on its own | 56.3 % | 0.01 ms | from 0.5 ms | 15 ms |
+ 
+Unpacking everything takes about twice as long as with `fast`. `normal` makes these files
+smaller, 45.4 %, but reading one of them takes about 350 ms.
+ 
+Encryption hardly protects the files of a game, because the game has to contain the password.
  
 ## What it does
  
