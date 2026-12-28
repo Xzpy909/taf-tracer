@@ -98,6 +98,21 @@ impl Coder for Encoder {
     }
 }
 
+/// Forgets everything. This is for models that only have to learn.
+pub(crate) struct Nowhere;
+
+impl Coder for Nowhere {
+    #[inline(always)]
+    fn bit(&mut self, _: u32, bit: u32) -> u32 {
+        bit
+    }
+
+    #[inline(always)]
+    fn direct(&mut self, value: u32, _: u32) -> u32 {
+        value
+    }
+}
+
 pub(crate) struct Decoder<'a> {
     data: &'a [u8],
     code: u64,

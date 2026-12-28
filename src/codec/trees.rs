@@ -6,7 +6,7 @@
 
 use super::window::{LISTS, List, Window};
 use super::{common_length, prefetch, read_u32, read_u64};
-use crate::helpers::Helpers;
+use std::ops::Range;
 use std::sync::MutexGuard;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
@@ -20,7 +20,7 @@ const LANES: usize = 12;
 
 /// A position to search for.
 #[derive(Clone, Copy)]
-struct Job {
+pub(crate) struct Job {
     pos: u32,
     /// The number of its tree.
     root: u32,
@@ -33,83 +33,78 @@ struct Job {
 /// the current position goes past the longest matches.
 ///
 /// The numbers are atomic because several threads use them, but never the same ones at once.
-struct Trees<'a> {
+pub(crate) struct Trees<'a> {
     data: &'a [u8],
     /// How many places to look at for each position.
     depth: u32,
     /// No match is longer than this.
     nice: usize,
+    root_bits: u32,
     /// The roots of the trees. Positions are stored with 1 added, and 0 means that there is none.
     roots: Vec<AtomicU32>,
     /// Two for each position: the subtrees with smaller and with larger data.
     children: Vec<AtomicU32>,
 }
 
-pub(crate) struct TreeFinder<'a> {
-    trees: Trees<'a>,
-    root_bits: u32,
-    /// The last positions with each hash of two and three bytes, and 1.
-    heads2: Vec<u32>,
-    heads3: Vec<u32>,
-    /// The positions of each group.
-    groups: Vec<Vec<Job>>,
-    /// Where the next window starts.
-    next: usize,
+/// The last positions with each hash of two and three bytes, and 1.
+pub(crate) struct Heads {
+    two: Vec<u32>,
+    three: Vec<u32>,
 }
+
+/// The positions of each group.
+pub(crate) type Groups = Vec<Vec<Job>>;
 
 fn zeros(n: usize) -> Vec<AtomicU32> {
     (0..n).map(|_| AtomicU32::new(0)).collect()
 }
 
-impl<'a> TreeFinder<'a> {
+impl Heads {
+    pub(crate) fn new() -> Self {
+        Heads {
+            two: vec![0; 1 << 16],
+            three: vec![0; 1 << BITS3],
+        }
+    }
+}
+
+impl<'a> Trees<'a> {
     pub(crate) fn new(data: &'a [u8], depth: u32, nice: usize) -> Self {
         let root_bits = (data.len().max(1 << 10).ilog2()).min(24);
-        TreeFinder {
-            trees: Trees {
-                data,
-                depth,
-                nice,
-                roots: zeros(1 << root_bits),
-                children: zeros(2 * data.len()),
-            },
+        Trees {
+            data,
+            depth,
+            nice,
             root_bits,
-            heads2: vec![0; 1 << 16],
-            heads3: vec![0; 1 << BITS3],
-            groups: vec![Vec::new(); GROUPS],
-            next: 0,
+            roots: zeros(1 << root_bits),
+            children: zeros(2 * data.len()),
         }
     }
 
-    pub(crate) fn has_more(&self) -> bool {
-        self.next < self.trees.data.len()
-    }
-
-    /// Finds the matches at all positions of the next window.
-    pub(crate) fn fill(&mut self, window: &mut Window, helpers: &Helpers) {
-        let data = self.trees.data;
-        let start = self.next;
-        self.next = window.clear(start, data.len());
-        for g in &mut self.groups {
+    /// Divides positions into groups. They must follow those from before.
+    pub(crate) fn divide(&self, range: Range<usize>, heads: &mut Heads, groups: &mut Groups) {
+        let data = self.data;
+        groups.resize_with(GROUPS, Vec::new);
+        for g in &mut *groups {
             g.clear();
         }
         // The last three positions have no four bytes.
-        for pos in start..self.next.min(data.len().saturating_sub(3)) {
+        for pos in range.start..range.end.min(data.len().saturating_sub(3)) {
             let v = read_u32(data, pos);
             let now = pos as u32 + 1;
             let h3 = ((v << 8).wrapping_mul(0x9E37_79B1) >> (32 - BITS3)) as usize;
             let root = v.wrapping_mul(0x9E37_79B1) >> (32 - self.root_bits);
-            self.groups[root as usize % GROUPS].push(Job {
+            groups[root as usize % GROUPS].push(Job {
                 pos: pos as u32,
                 root,
                 near: [
-                    std::mem::replace(&mut self.heads2[v as usize & 0xFFFF], now),
-                    std::mem::replace(&mut self.heads3[h3], now),
+                    std::mem::replace(&mut heads.two[v as usize & 0xFFFF], now),
+                    std::mem::replace(&mut heads.three[h3], now),
                 ],
             });
         }
-        let next = AtomicUsize::new(0);
-        let window = &*window;
-        helpers.run(|| self.trees.search(&self.groups, window, &next));
+        // The largest ones come first, so that no thread is left with one of them at the end.
+        groups.sort_unstable_by_key(|g| std::cmp::Reverse(g.len()));
     }
 }
 
@@ -138,7 +133,7 @@ struct State {
 
 impl Trees<'_> {
     /// Searches for the positions of groups until there are none left.
-    fn search(&self, groups: &[Vec<Job>], window: &Window, next_group: &AtomicUsize) {
+    pub(crate) fn search(&self, groups: &Groups, window: &Window, next_group: &AtomicUsize) {
         let mut lanes: Vec<Lane> = Vec::with_capacity(LANES);
         let mut are_more = true;
         loop {

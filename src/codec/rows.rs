@@ -6,6 +6,7 @@
 
 use super::window::Window;
 use super::{common_length, prefetch, read_u32, read_u64};
+use std::ops::Range;
 
 /// How many positions there are in a row.
 const ROW: usize = 12;
@@ -92,8 +93,6 @@ pub(crate) struct Rows<'a> {
     long: Vec<Row>,
     /// The candidates for the next positions.
     waiting: [Candidates; NEAR],
-    /// Where the next window starts.
-    next: usize,
 }
 
 impl<'a> Rows<'a> {
@@ -108,16 +107,11 @@ impl<'a> Rows<'a> {
             short: vec![NEW_ROW; 1 << row_bits],
             long: vec![NEW_ROW; 1 << row_bits],
             waiting: [Candidates::default(); NEAR],
-            next: 0,
         };
         for pos in 0..NEAR.min(data.len()) {
             rows.insert(pos);
         }
         rows
-    }
-
-    pub(crate) fn has_more(&self) -> bool {
-        self.next < self.data.len()
     }
 
     /// The numbers of the rows for a position, and its tags in them.
@@ -156,13 +150,11 @@ impl<'a> Rows<'a> {
         self.waiting[pos % NEAR] = c;
     }
 
-    /// Finds the matches at all positions of the next window.
-    pub(crate) fn fill(&mut self, window: &mut Window) {
+    /// Finds the matches at all positions of the window. They must follow those from before.
+    pub(crate) fn fill(&mut self, range: Range<usize>, window: &Window) {
         let data = self.data;
-        let start = self.next;
-        self.next = window.clear(start, data.len());
         let mut list = window.list(0);
-        for pos in start..self.next {
+        for pos in range {
             let c = self.waiting[pos % NEAR];
             if pos + FAR + 8 <= data.len() {
                 let [(short, _), (long, _)] = self.rows(pos + FAR);

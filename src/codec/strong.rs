@@ -5,12 +5,12 @@
 //! of one that adapts fast and one that adapts slowly, and that blocks are independent, so that
 //! the unpacked data itself is the dictionary.
 
-use super::finder::{Effort, Finder};
-use super::range::{Coder, Decoder, Encoder};
-use super::{common_length, copy_match};
+use super::finder::Effort;
+use super::range::{Coder, Decoder, Encoder, Nowhere};
+use super::window::Window;
+use super::{common_length, copy_match, pipeline};
 use crate::error::{EARLY_END, Result, corrupt};
 use crate::helpers::Helpers;
-use std::thread;
 
 const MIN_MATCH: usize = 2;
 /// How many bytes copying may write too much.
@@ -126,6 +126,7 @@ fn reverse_tree_price(probs: &[Prob], value: u32, n: u32) -> u32 {
 /// The most different positions in a group of bytes, such as an instruction.
 const POSITIONS: usize = 4;
 
+#[derive(Clone)]
 struct Lengths {
     choice: [Prob; 2],
     low: [[Prob; 8]; POSITIONS],
@@ -244,6 +245,7 @@ impl Params {
     }
 }
 
+#[derive(Clone)]
 struct Model {
     params: Params,
     is_match: [[Prob; POSITIONS]; STATES],
@@ -462,36 +464,107 @@ pub(crate) fn pack(data: &[u8], effort: Effort, helpers: &Helpers) -> Vec<u8> {
         nice: effort.nice.min(LONG - 1),
         ..effort
     };
-    thread::scope(|scope| {
-        let finder = Finder::new(data, effort, scope, helpers);
-        pack_with(data, effort, finder)
-    })
+    let params = Params::choose(data);
+    let mut out = Vec::with_capacity(data.len() / 3);
+    out.push(params.to_byte());
+    pipeline::pack(data, effort, Packer::new(params, out), helpers)
 }
 
-fn pack_with<'s, 'a: 's>(data: &'a [u8], effort: Effort, finder: Finder<'s, '_, 'a>) -> Vec<u8> {
-    let params = Params::choose(data);
-    let mut parser = Parser::new(data, effort, finder, Model::new(params));
-    let mut c = Encoder::new(Vec::with_capacity(data.len() / 3));
-    let mut out = vec![params.to_byte()];
-    let mut pos = 0;
-    let mut state = 0;
-    let mut reps = FIRST_REPS;
-    while pos < data.len() {
-        parser.parse(pos, state, reps);
-        for i in (0..parser.steps.len()).rev() {
-            let (length, offset) = parser.steps[i];
-            let at = parser.model.position(pos);
-            parser.model.step(&mut c, state, at, (length, offset));
-            if offset == LITERAL {
-                let (previous, other) = literal_neighbors(data, pos, state, reps[0]);
-                parser.model.literal(&mut c, previous, other, data[pos]);
-            }
-            advance(&mut state, &mut reps, length, offset);
-            pos += length;
+/// A length and a distance, or 1 and 0 for a literal. The length is 1 for a single byte with the
+/// previous distance.
+pub(crate) type Step = (u32, u32);
+
+/// What there is at the start of a part of the data, or before it.
+#[derive(Clone)]
+pub(crate) struct Start {
+    model: Model,
+    state: State,
+    reps: [u32; 4],
+}
+
+/// Writes what the parsers chose.
+pub(crate) struct Packer {
+    now: Start,
+    coder: Encoder,
+    pos: usize,
+    /// The last step of the part before, which can still get longer.
+    last: Option<Step>,
+}
+
+impl Packer {
+    /// Appends to `out`.
+    fn new(params: Params, out: Vec<u8>) -> Self {
+        Packer {
+            now: Start {
+                model: Model::new(params),
+                state: 0,
+                reps: FIRST_REPS,
+            },
+            coder: Encoder::new(out),
+            pos: 0,
+            last: None,
         }
     }
-    out.extend_from_slice(&c.finish());
-    out
+
+    /// The current model. A parser can start with it, also if it is for a later part.
+    pub(crate) fn start(&self) -> Start {
+        self.now.clone()
+    }
+
+    /// Adds the steps of the next part.
+    pub(crate) fn add(&mut self, data: &[u8], mut steps: &[Step]) {
+        if let (Some(last), Some((first, rest))) = (&mut self.last, steps.split_first())
+            && first.1 > 0
+            && first.1 == last.1
+        {
+            // This match only ended because the part did.
+            last.0 += first.0;
+            steps = rest;
+        }
+        let Some((last, steps)) = steps.split_last() else {
+            return;
+        };
+        if let Some(before) = self.last.replace(*last) {
+            self.step(data, before);
+        }
+        for step in steps {
+            self.step(data, *step);
+        }
+    }
+
+    pub(crate) fn finish(mut self, data: &[u8]) -> Vec<u8> {
+        if let Some(last) = self.last.take() {
+            self.step(data, last);
+        }
+        self.coder.finish()
+    }
+
+    #[inline(always)]
+    fn step(&mut self, data: &[u8], (length, distance): Step) {
+        // The parser may have had other previous distances at the start of the part.
+        let offset = match self.now.reps.iter().position(|r| *r == distance) {
+            Some(0) => 0,
+            Some(rep) if length > 1 => rep as u32,
+            None if length > 1 => distance + NEW,
+            _ => LITERAL,
+        };
+        let step = (length as usize, offset);
+        self.now.code(&mut self.coder, data, self.pos, step);
+        self.pos += length as usize;
+    }
+}
+
+impl Start {
+    #[inline(always)]
+    fn code(&mut self, c: &mut impl Coder, data: &[u8], pos: usize, step: (usize, u32)) {
+        let at = self.model.position(pos);
+        self.model.step(c, self.state, at, step);
+        if step.1 == LITERAL {
+            let (previous, other) = literal_neighbors(data, pos, self.state, self.reps[0]);
+            self.model.literal(c, previous, other, data[pos]);
+        }
+        advance(&mut self.state, &mut self.reps, step.0, step.1);
+    }
 }
 
 #[inline(always)]
@@ -556,17 +629,14 @@ impl Nodes {
 }
 
 /// Finds a cheap way to store the data with matches and literals.
-struct Parser<'s, 'e, 'a> {
-    data: &'a [u8],
-    effort: Effort,
-    finder: Finder<'s, 'e, 'a>,
-    model: Model,
+pub(crate) struct Parser {
+    nice: usize,
+    /// This learns from what the parser chooses, as the one of the packer will do later.
+    now: Start,
     nodes: Nodes,
     matches: Vec<(u32, u32)>,
     /// The result, from the last step to the first one.
     steps: Vec<(usize, u32)>,
-    /// When to update the prices.
-    next_update: usize,
     match_prices: [[u32; LONG]; POSITIONS],
     rep_prices: [[u32; LONG]; POSITIONS],
     slot_prices: [[u32; 64]; 4],
@@ -574,13 +644,11 @@ struct Parser<'s, 'e, 'a> {
     align_prices: [u32; 16],
 }
 
-impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
-    fn new(data: &'a [u8], effort: Effort, finder: Finder<'s, 'e, 'a>, model: Model) -> Self {
+impl Parser {
+    pub(crate) fn new(effort: Effort, start: &Start) -> Self {
         Parser {
-            data,
-            effort,
-            finder,
-            model,
+            nice: effort.nice,
+            now: start.clone(),
             nodes: Nodes {
                 prices: vec![u32::MAX; AHEAD + 2 * LONG + 2],
                 ways: vec![NO_NODE; AHEAD + 2 * LONG + 2],
@@ -588,7 +656,6 @@ impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
             },
             matches: Vec::new(),
             steps: Vec::new(),
-            next_update: 0,
             match_prices: [[0; LONG]; POSITIONS],
             rep_prices: [[0; LONG]; POSITIONS],
             slot_prices: [[0; 64]; 4],
@@ -598,7 +665,7 @@ impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
     }
 
     fn update_prices(&mut self) {
-        let m = &self.model;
+        let m = &self.now.model;
         for at in 0..1 << m.params.position_bits {
             m.match_lengths.prices(at, &mut self.match_prices[at]);
             m.rep_lengths.prices(at, &mut self.rep_prices[at]);
@@ -636,7 +703,7 @@ impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
 
     /// The price of the bits that say which previous distance a longer match has.
     fn rep_price(&self, state: State, at: usize, rep: u32) -> u32 {
-        let (m, s) = (&self.model, state as usize);
+        let (m, s) = (&self.now.model, state as usize);
         m.is_match[s][at].price(1)
             + m.is_rep[s].price(1)
             + match rep {
@@ -655,13 +722,13 @@ impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
     #[inline(always)]
     fn offer_after(
         &mut self,
+        data: &[u8],
         pos: usize,
         node: usize,
         price: u32,
         before: (State, [u32; 4]),
         first: (usize, u32),
     ) {
-        let data = self.data;
         let distance = match first.1 {
             LITERAL => before.1[0],
             rep @ 0..NEW => before.1[rep as usize],
@@ -670,42 +737,68 @@ impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
         let at = pos + first.0 + 1;
         // Mostly this is all.
         if at + 2 <= data.len() && data[at..at + 2] == data[at - distance as usize..][..2] {
-            self.offer_long_after(pos, node, price, before, first);
+            self.offer_long_after(data, pos, node, price, before, first);
         }
     }
 
     #[inline(never)]
     fn offer_long_after(
         &mut self,
+        data: &[u8],
         pos: usize,
         node: usize,
         price: u32,
         (mut state, mut reps): (State, [u32; 4]),
         first: (usize, u32),
     ) {
-        let data = self.data;
         let mid = pos + first.0;
         let rep_at = |r: u32| mid + 1 - r as usize;
         advance(&mut state, &mut reps, first.0, first.1);
-        let end = data.len().min(mid + 1 + self.effort.nice);
+        let end = data.len().min(mid + 1 + self.nice);
         let n = common_length(data, rep_at(reps[0]), mid + 1, end);
         let (previous, other) = literal_neighbors(data, mid, state, reps[0]);
         let price = price
-            + self.model.is_match[state as usize][self.model.position(mid)].price(0)
-            + self.model.literal_price(previous, other, data[mid]);
-        let at = self.model.position(mid + 1);
+            + self.now.model.is_match[state as usize][self.now.model.position(mid)].price(0)
+            + self.now.model.literal_price(previous, other, data[mid]);
+        let at = self.now.model.position(mid + 1);
         let price = price + self.rep_price(after_literal(state), at, 0) + self.rep_prices[at][n];
         self.nodes
             .offer(node + first.0 + 1 + n, price, node, (n, 0), first);
     }
 
-    /// Finds the steps from `start` on, and puts them into `steps`.
-    fn parse(&mut self, start: usize, state: State, reps: [u32; 4]) {
-        let data = self.data;
-        if start >= self.next_update {
-            self.next_update = start + (1 << 12);
-            self.update_prices();
+    /// Finds steps for the data from `pos` to its end, and appends them to `out`.
+    pub(crate) fn parse_part(
+        &mut self,
+        data: &[u8],
+        mut pos: usize,
+        start: &Start,
+        window: &mut Window,
+        out: &mut Vec<Step>,
+    ) {
+        self.now.clone_from(start);
+        let mut next_update = pos;
+        while pos < data.len() {
+            if pos >= next_update {
+                next_update = pos + (1 << 12);
+                self.update_prices();
+            }
+            self.parse(data, window, pos);
+            while let Some((length, offset)) = self.steps.pop() {
+                let distance = match offset {
+                    LITERAL => 0,
+                    0..NEW => self.now.reps[offset as usize],
+                    _ => offset - NEW,
+                };
+                out.push((length as u32, distance));
+                self.now.code(&mut Nowhere, data, pos, (length, offset));
+                pos += length;
+            }
         }
+    }
+
+    /// Finds the steps from `start` on, and puts them into `steps`.
+    fn parse(&mut self, data: &[u8], window: &mut Window, start: usize) {
+        let Start { state, reps, .. } = self.now;
         self.steps.clear();
         self.nodes.end = 0;
         self.nodes.prices[0] = 0;
@@ -727,7 +820,7 @@ impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
                 }
                 self.arrive(cur);
             }
-            if let Some(long) = self.offer_all(start + cur, cur) {
+            if let Some(long) = self.offer_all(data, window, start + cur, cur) {
                 self.steps.push(long);
                 break;
             }
@@ -771,14 +864,26 @@ impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
 
     /// Tries all steps from a node on. If one is so long that it should be taken anyway, this
     /// returns only that.
-    fn offer_all(&mut self, pos: usize, cur: usize) -> Option<(usize, u32)> {
-        let data = self.data;
+    fn offer_all(
+        &mut self,
+        data: &[u8],
+        window: &mut Window,
+        pos: usize,
+        cur: usize,
+    ) -> Option<(usize, u32)> {
         let price = self.nodes.prices[cur];
         let Node { state, reps, .. } = self.nodes.ways[cur];
         let mut matches = std::mem::take(&mut self.matches);
-        self.finder.find(pos, &mut matches);
+        window.get(pos, &mut matches);
         let left = data.len() - pos;
-        let limit = left.min(self.effort.nice);
+        let limit = left.min(self.nice);
+        // These can go on behind the end of the part.
+        for m in &mut matches {
+            m.0 = m.0.min(limit as u32);
+        }
+        if limit < MIN_MATCH {
+            matches.clear();
+        }
 
         let mut rep_lengths = [0; 4];
         for (n, &r) in rep_lengths.iter_mut().zip(&reps) {
@@ -789,10 +894,10 @@ impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
         }
         let mut long = rep_lengths
             .iter()
-            .position(|n| *n == self.effort.nice)
+            .position(|n| *n == self.nice)
             .map(|i| i as u32);
         if let (None, Some(&(n, d))) = (long, matches.last())
-            && n as usize == self.effort.nice
+            && n as usize == self.nice
         {
             long = Some(d + NEW);
         }
@@ -807,23 +912,23 @@ impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
         }
 
         let s = state as usize;
-        let at = self.model.position(pos);
-        let is_match = self.model.is_match[s][at];
+        let at = self.now.model.position(pos);
+        let is_match = self.now.model.is_match[s][at];
         let (previous, other) = literal_neighbors(data, pos, state, reps[0]);
         let literal =
-            price + is_match.price(0) + self.model.literal_price(previous, other, data[pos]);
+            price + is_match.price(0) + self.now.model.literal_price(previous, other, data[pos]);
         self.nodes
             .offer(cur + 1, literal, cur, (1, LITERAL), (0, 0));
-        let is_rep = self.model.is_rep[s];
+        let is_rep = self.now.model.is_rep[s];
         if rep_lengths[0] > 0 {
             let short = price
                 + is_match.price(1)
                 + is_rep.price(1)
-                + self.model.is_not_rep0[s].price(0)
-                + self.model.is_long_rep0[s][at].price(0);
+                + self.now.model.is_not_rep0[s].price(0)
+                + self.now.model.is_long_rep0[s][at].price(0);
             self.nodes.offer(cur + 1, short, cur, (1, 0), (0, 0));
         } else if reps[0] as usize <= pos {
-            self.offer_after(pos, cur, literal, (state, reps), (1, LITERAL));
+            self.offer_after(data, pos, cur, literal, (state, reps), (1, LITERAL));
         }
         for (i, &n) in rep_lengths.iter().enumerate() {
             if n < MIN_MATCH {
@@ -835,7 +940,7 @@ impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
                     .offer(cur + n, base + p, cur, (n, i as u32), (0, 0));
             }
             let p = base + self.rep_prices[at][n];
-            self.offer_after(pos, cur, p, (state, reps), (n, i as u32));
+            self.offer_after(data, pos, cur, p, (state, reps), (n, i as u32));
         }
         let base = price + is_match.price(1) + is_rep.price(0);
         let mut n = MIN_MATCH;
@@ -853,10 +958,61 @@ impl<'s, 'e, 'a: 's> Parser<'s, 'e, 'a> {
                 self.nodes.offer(cur + n, base + p, cur, step(n), (0, 0));
             }
             let p = base + self.match_prices[at][longest];
-            self.offer_after(pos, cur, p, (state, reps), step(longest));
+            self.offer_after(data, pos, cur, p, (state, reps), step(longest));
             n = longest + 1;
         }
         self.matches = matches;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Effort as Profile;
+    use super::super::pipeline::PART;
+    use super::*;
+
+    #[test]
+    fn parts_fit_together() {
+        let mut x = 1u32;
+        let mut next = || {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            x >> 16
+        };
+        // Lines with a few changes, so that there are matches everywhere.
+        let mut data = b"Whiplash, Moonforge and Calypso. ".repeat(8 * PART / 32);
+        for _ in 0..40_000 {
+            let at = (next() << 5) as usize % data.len();
+            data[at] = next() as u8;
+        }
+        // One match that goes over several parts.
+        data[2 * PART - 100..4 * PART + 100].fill(0);
+        for size in [
+            0,
+            1,
+            PART - 1,
+            PART,
+            PART + 1,
+            PART + 2,
+            3 * PART,
+            7 * PART + 5,
+        ] {
+            let data = &data[..size];
+            for profile in [Profile::NORMAL, Profile::SMALL] {
+                let Profile::Strong(effort) = profile else {
+                    panic!("both use this method");
+                };
+                let packed = pack(data, effort, &Helpers::new(0));
+                assert!(unpack(&packed, size).unwrap() == data);
+                assert!(packed == pack(data, effort, &Helpers::new(1)));
+                assert!(packed == pack(data, effort, &Helpers::new(6)));
+            }
+        }
+        let zeros = vec![0; 5 * PART];
+        let Profile::Strong(effort) = Profile::NORMAL else {
+            panic!("this uses this method");
+        };
+        // The parts cost nothing if a match goes through all of them.
+        assert!(pack(&zeros, effort, &Helpers::new(2)).len() < 30);
     }
 }

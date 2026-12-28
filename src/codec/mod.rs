@@ -5,6 +5,7 @@ mod fast;
 mod finder;
 mod huffman;
 mod mix;
+mod pipeline;
 mod range;
 mod rows;
 mod strong;
@@ -56,11 +57,11 @@ impl Effort {
     pub(crate) const FASTEST: Effort = Effort::Fast(fast::Effort { depth: 0, nice: 0 });
     pub(crate) const FAST: Effort = Effort::Fast(fast::Effort { depth: 4, nice: 48 });
     pub(crate) const NORMAL: Effort = Effort::Strong(finder::Effort {
-        search: finder::Search::Rows,
+        method: finder::Method::Rows,
         nice: 48,
     });
     pub(crate) const SMALL: Effort = Effort::Strong(finder::Effort {
-        search: finder::Search::Trees(48),
+        method: finder::Method::Trees(48),
         nice: 273,
     });
 
@@ -69,7 +70,7 @@ impl Effort {
         match self {
             Effort::Stored => block,
             Effort::Fast(_) => 6 * block + (1 << 21),
-            Effort::Strong(_) => 14 * block + (1 << 23),
+            Effort::Strong(_) => 14 * block + (1 << 24),
             Effort::Mix => 2 * block + mix::MEMORY as u64,
         }
     }
