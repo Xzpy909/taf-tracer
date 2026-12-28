@@ -19,6 +19,7 @@ path = "src/main.rs"
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "parallel", "zeroize"] }
 getrandom = { version = "0.4", features = ["std"] }
+reed-solomon-simd = "3.1.0"
 # Only the command uses this one.
 rpassword = "7.5.5"
 zeroize = "1.9"

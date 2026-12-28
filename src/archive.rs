@@ -4,6 +4,7 @@ use crate::entry::Entry;
 use crate::error::{Error, Result, corrupt};
 use crate::hash::hash;
 use crate::index::{self, Block, FOOTER, Footer, HEADER, Packing};
+use crate::recovery;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -74,6 +75,8 @@ struct Place {
 struct Shared {
     file: Mutex<Box<dyn ReadSeek>>,
     len: u64,
+    /// The size of the archive without its recovery data.
+    own_len: u64,
     limits: Limits,
     threads: usize,
     cipher: Option<Cipher>,
@@ -180,8 +183,13 @@ impl Archive {
         password: Option<&Password>,
         limits: Limits,
     ) -> Result<Self> {
-        let len = reader.seek(SeekFrom::End(0))?;
+        let file_len = reader.seek(SeekFrom::End(0))?;
+        let recovery = recovery::at_end(&mut reader)?;
+        let len = recovery.as_ref().map_or(file_len, |r| r.archive_len());
         let header = read_vec(&mut reader, 0, len.min(HEADER as u64))?;
+        if recovery.is_some_and(|r| !r.has_head(&header)) {
+            return corrupt("its start is damaged");
+        }
         let is_encrypted = index::check_header(&header)?;
         let head_len = (HEADER + if is_encrypted { LOCK } else { 0 }) as u64;
         let end = len
@@ -258,7 +266,8 @@ impl Archive {
         Ok(Archive {
             shared: Arc::new(Shared {
                 file: Mutex::new(Box::new(reader)),
-                len,
+                len: file_len,
+                own_len: len,
                 limits,
                 cipher,
                 threads: thread::available_parallelism().map_or(1, |n| n.get()),
@@ -287,7 +296,17 @@ impl Archive {
         self.shared.cipher.is_some()
     }
 
-    /// The size of the archive itself, in bytes.
+    /// Whether the archive has recovery data. [`Recovery`](crate::Recovery) checks and uses it.
+    pub fn has_recovery(&self) -> bool {
+        self.recovery_size() > 0
+    }
+
+    /// How much of [`packed_size`](Self::packed_size) is recovery data.
+    pub fn recovery_size(&self) -> u64 {
+        self.shared.len - self.shared.own_len
+    }
+
+    /// The size of the archive itself, in bytes. This includes its recovery data.
     pub fn packed_size(&self) -> u64 {
         self.shared.len
     }
@@ -295,7 +314,7 @@ impl Archive {
     /// Goes over all entries and their data. This is the fastest way to read more than one entry.
     pub fn walk(&self) -> Walk {
         Walk {
-            budget: self.shared.limits.budget(self.shared.len),
+            budget: self.shared.limits.budget(self.shared.own_len),
             shared: self.shared.clone(),
             next: 0,
             pos: 0,

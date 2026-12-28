@@ -23,6 +23,8 @@
 //! own. The index says how, and lists the entries. As it comes last, an archive can be written
 //! from the start to the end without going back.
 //!
+//! Recovery data can follow after the footer. `src/recovery.rs` explains it.
+//!
 //! Archives with a password have another version, and these differences:
 //!
 //! - After the header comes the lock, which `src/crypt.rs` explains. The checksum in the footer

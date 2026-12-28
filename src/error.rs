@@ -21,6 +21,8 @@ pub enum Error {
     PasswordNeeded,
     /// The password is not the one of the archive.
     WrongPassword,
+    /// The archive has no recovery data, or nothing is left of it.
+    NoRecoveryData,
     /// Unpacking would exceed one of the [`Limits`](crate::Limits).
     LimitExceeded(&'static str),
     /// The caller asked for something impossible, such as an entry with an invalid name.
@@ -45,6 +47,9 @@ impl fmt::Display for Error {
             Error::Checksum => f.write_str("the archive is damaged: wrong checksum"),
             Error::PasswordNeeded => f.write_str("the archive needs a password"),
             Error::WrongPassword => f.write_str("the password is wrong"),
+            Error::NoRecoveryData => {
+                f.write_str("the archive has no recovery data, or nothing is left of it")
+            }
             Error::LimitExceeded(what) => write!(f, "limit exceeded: {what}"),
             Error::InvalidInput(what) => f.write_str(what),
         }

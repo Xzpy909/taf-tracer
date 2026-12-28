@@ -31,6 +31,9 @@
 //! [`WriteOptions::password`] encrypts an archive, with the names of its files, and
 //! [`Archive::open_with_password`] opens it.
 //!
+//! [`Recovery`] adds recovery data to an archive, so that it can be repaired if some of it gets
+//! damaged later.
+//!
 //! Archives can come from strangers, so no part of them is trusted: damaged ones give an
 //! [`Error`], and [`Limits`] protect against small archives that unpack to enormous files.
 //!
@@ -49,6 +52,7 @@ mod filter;
 mod hash;
 mod index;
 mod parallel;
+mod recovery;
 mod skip;
 mod tree;
 mod writer;
@@ -58,6 +62,7 @@ pub use crypt::Password;
 pub use entry::{Entry, EntryKind};
 pub use error::{Error, Result};
 pub use extract::{ExtractOptions, ExtractReport};
+pub use recovery::{Recovery, RecoveryReport};
 pub use skip::SkipReason;
 pub use tree::TreeReport;
 pub use writer::{ArchiveWriter, FileOptions, Profile, WriteOptions};
