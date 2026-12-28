@@ -422,8 +422,8 @@ mod tests {
     fn craft(entries: Vec<Entry>, data: &[u8]) -> Archive {
         use crate::codec::Method;
         use crate::hash::hash;
-        use crate::index::{self, Block, Footer};
-        let mut out = index::header().to_vec();
+        use crate::index::{self, Block, Footer, Packing};
+        let mut out = index::header(false).to_vec();
         out.extend_from_slice(data);
         let block = Block {
             method: Method::Stored,
@@ -437,12 +437,14 @@ mod tests {
         let footer = Footer {
             start: out.len() as u64,
             packed: index.len() as u64,
-            size: index.len() as u64,
-            hash: hash(&index),
-            method: Method::Stored,
+            packing: Some(Packing {
+                size: index.len() as u64,
+                hash: hash(&index),
+                method: Method::Stored,
+            }),
         };
         out.extend_from_slice(&index);
-        out.extend_from_slice(&footer.to_bytes());
+        out.extend_from_slice(&footer.to_bytes(&index::header(false)));
         Archive::from_reader(io::Cursor::new(out), crate::Limits::default()).unwrap()
     }
 

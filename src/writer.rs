@@ -1,13 +1,15 @@
 use crate::codec::{self, Effort};
+use crate::crypt::{self, Cipher, Cost, LOCK, Password, Use};
 use crate::entry::{Entry, EntryKind};
 use crate::error::{Error, Result};
 use crate::filter::{Filter, Section};
 use crate::hash::hash;
-use crate::index::{self, Block, Footer, HEADER, MAX_BLOCK, Part};
+use crate::index::{self, Block, Footer, HEADER, MAX_BLOCK, Packing, Part};
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
@@ -71,6 +73,12 @@ pub struct WriteOptions {
     /// How much memory to use, if one block does not need more. This can mean that fewer blocks
     /// are packed at the same time. The default is 4 GiB.
     pub max_memory: Option<u64>,
+    /// Encrypts the archive, if there is a password. This includes the names of the files, but
+    /// not the size of the archive.
+    ///
+    /// Without the password, nobody can open the archive, and there is no way around that.
+    /// Making it takes a moment, and 256 MiB of memory whatever `max_memory` is.
+    pub password: Option<Password>,
 }
 
 impl WriteOptions {
@@ -95,6 +103,12 @@ impl WriteOptions {
     /// Sets [`max_memory`](Self::max_memory).
     pub fn max_memory(mut self, size: u64) -> Self {
         self.max_memory = Some(size);
+        self
+    }
+
+    /// Sets [`password`](Self::password).
+    pub fn password(mut self, password: impl Into<Password>) -> Self {
+        self.password = Some(password.into());
         self
     }
 }
@@ -122,6 +136,9 @@ impl FileOptions {
         self
     }
 }
+
+/// A block, and its data as it will be in the archive.
+type Packed = Result<(Block, Vec<u8>)>;
 
 /// Writes an archive.
 ///
@@ -167,8 +184,13 @@ pub struct ArchiveWriter<W: Write> {
     file_filters: Option<Vec<Section>>,
     is_in_file: bool,
     /// Blocks that are being packed, in their order.
-    jobs: VecDeque<JoinHandle<(Block, Vec<u8>)>>,
+    jobs: VecDeque<JoinHandle<Packed>>,
     blocks: Vec<Block>,
+    /// How many blocks there are, with those that are still being packed.
+    block_count: u64,
+    cipher: Option<Arc<Cipher>>,
+    /// The header, and the lock if there is a password.
+    head: Vec<u8>,
     entries: Vec<Entry>,
     paths: HashSet<String>,
     /// How much was written.
@@ -187,7 +209,11 @@ impl ArchiveWriter<File> {
 impl<W: Write> ArchiveWriter<W> {
     /// Writes an archive to `out`. This never goes back, so `out` can also be a connection to
     /// another program or computer.
-    pub fn new(mut out: W, options: &WriteOptions) -> Result<Self> {
+    pub fn new(out: W, options: &WriteOptions) -> Result<Self> {
+        Self::with_cost(out, options, Cost::DEFAULT)
+    }
+
+    pub(crate) fn with_cost(mut out: W, options: &WriteOptions, cost: Cost) -> Result<Self> {
         let block_size = options.block_size.unwrap_or(options.profile.block_size());
         if !(1 << 16..=MAX_BLOCK).contains(&block_size) {
             return Err(Error::InvalidInput(
@@ -199,7 +225,15 @@ impl<W: Write> ArchiveWriter<W> {
         let threads = options
             .threads
             .unwrap_or_else(|| thread::available_parallelism().map_or(1, |n| n.get()));
-        out.write_all(&index::header())?;
+        let mut head = Vec::with_capacity(HEADER + LOCK);
+        head.extend_from_slice(&index::header(options.password.is_some()));
+        let mut cipher = None;
+        if let Some(password) = &options.password {
+            let (lock, c) = crypt::lock(&head, password, cost)?;
+            head.extend_from_slice(&lock);
+            cipher = Some(Arc::new(c));
+        }
+        out.write_all(&head)?;
         Ok(ArchiveWriter {
             out,
             profile: options.profile,
@@ -215,7 +249,10 @@ impl<W: Write> ArchiveWriter<W> {
             blocks: Vec::new(),
             entries: Vec::new(),
             paths: HashSet::new(),
-            pos: HEADER as u64,
+            pos: head.len() as u64,
+            block_count: 0,
+            cipher,
+            head,
             is_broken: false,
         })
     }
@@ -372,13 +409,17 @@ impl<W: Write> ArchiveWriter<W> {
         while self.jobs.len() >= self.threads {
             self.write_block()?;
         }
+        // No other block may ever get the same number, or the encryption would not be safe.
+        let number = self.block_count;
+        self.block_count += 1;
+        let cipher = self.cipher.clone();
         let job = move || {
             let size = data.len() as u64;
             let hash = hash(&data);
             for p in &parts {
                 p.filter.apply(&mut data[p.start..p.end]);
             }
-            let (method, packed) = codec::pack(data, effort);
+            let (method, mut packed) = codec::pack(data, effort);
             let block = Block {
                 method,
                 packed: packed.len() as u64,
@@ -386,7 +427,10 @@ impl<W: Write> ArchiveWriter<W> {
                 hash,
                 parts,
             };
-            (block, packed)
+            if let Some(c) = cipher {
+                c.seal(Use::Block(number), &mut packed)?;
+            }
+            Ok((block, packed))
         };
         self.jobs.push_back(thread::Builder::new().spawn(job)?);
         Ok(())
@@ -395,9 +439,11 @@ impl<W: Write> ArchiveWriter<W> {
     /// Writes the next packed block when it is done.
     fn write_block(&mut self) -> Result<()> {
         if let Some(job) = self.jobs.pop_front() {
-            let (block, packed) = job.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            let (block, packed) = job
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))?;
             self.out.write_all(&packed)?;
-            self.pos += block.packed;
+            self.pos += packed.len() as u64;
             self.blocks.push(block);
         }
         Ok(())
@@ -413,16 +459,19 @@ impl<W: Write> ArchiveWriter<W> {
         }
         let index = index::write(&self.blocks, &self.entries);
         let (size, hash) = (index.len() as u64, hash(&index));
-        let (method, packed) = codec::pack(index, Effort::NORMAL);
+        let (method, mut packed) = codec::pack(index, Effort::NORMAL);
+        let packing = Packing { size, hash, method };
+        if let Some(c) = &self.cipher {
+            packed = [&packing.to_bytes()[..], &packed].concat();
+            c.seal(Use::Index, &mut packed)?;
+        }
         let footer = Footer {
             start: self.pos,
             packed: packed.len() as u64,
-            size,
-            hash,
-            method,
+            packing: self.cipher.is_none().then_some(packing),
         };
         self.out.write_all(&packed)?;
-        self.out.write_all(&footer.to_bytes())?;
+        self.out.write_all(&footer.to_bytes(&self.head))?;
         self.out.flush()?;
         Ok(self.out)
     }
