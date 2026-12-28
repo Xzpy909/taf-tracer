@@ -26,8 +26,17 @@ pub struct Entry {
     pub kind: EntryKind,
     /// The size of the data.
     pub size: u64,
+    /// Whether this file has the same data as the entry before it, which is a file too. Then the
+    /// archive has this data only once.
+    pub is_copy: bool,
     /// When it was modified.
     pub modified: Option<SystemTime>,
+    /// When it was made. Only archives from Windows have this.
+    pub created: Option<SystemTime>,
+    /// Whether Windows hides it.
+    pub hidden: bool,
+    /// Whether Windows protects it from changes. For Unix, this is in [`mode`](Self::mode).
+    pub read_only: bool,
     /// The permissions as in Unix, with the bits `0o7777`.
     pub mode: Option<u32>,
     /// Where a link points to.
@@ -40,7 +49,11 @@ impl Entry {
             path,
             kind,
             size: 0,
+            is_copy: false,
             modified: None,
+            created: None,
+            hidden: false,
+            read_only: false,
             mode: None,
             link_target: None,
         }

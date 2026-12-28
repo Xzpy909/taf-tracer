@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 use taf_tracer::{
     Archive, ArchiveWriter, EntryKind, Error, ExtractOptions, Limits, Password, Profile, Recovery,
-    RecoveryReport, WriteOptions,
+    RecoveryReport, TreeReport, WriteOptions,
 };
 
 const HELP: &str = "\
@@ -249,18 +249,24 @@ fn create(args: &Args, archive: &str, files: &[String]) -> Result<bool, Failure>
     options.threads = args.threads;
     options.block_size = args.block.map(|b| b.saturating_mul(1 << 20));
     let start = Instant::now();
-    let (count, bytes, complete) = write_whole(archive, |part| {
+    let report = write_whole(archive, |part| {
         fill(&options, recovery.as_ref(), part, archive, files)
     })?;
     let packed = std::fs::metadata(archive)?.len();
     println!(
-        "{count} files, {} -> {} ({:.1} %) in {:.1} s",
-        size(bytes),
+        "{} files, {} -> {} ({:.1} %) in {:.1} s",
+        report.files,
+        size(report.bytes),
         size(packed),
-        packed as f64 * 100.0 / bytes.max(1) as f64,
+        packed as f64 * 100.0 / report.bytes.max(1) as f64,
         start.elapsed().as_secs_f64()
     );
-    Ok(complete)
+    match report.copies {
+        0 => {}
+        1 => println!("1 of them is a copy of another, and stored only once"),
+        n => println!("{n} of them are copies of others, and stored only once"),
+    }
+    Ok(report.skipped.is_empty())
 }
 
 fn fill(
@@ -269,7 +275,7 @@ fn fill(
     part: &Path,
     archive: &Path,
     files: &[String],
-) -> Result<(u64, u64, bool), Failure> {
+) -> Result<TreeReport, Failure> {
     let mut writer = ArchiveWriter::new(new_file(part)?, options)?;
     // The archive must not become a part of itself.
     let own = [part, archive].map(|p| p.canonicalize().ok());
@@ -278,24 +284,19 @@ fn fill(
             .flatten()
             .any(|o| o.file_name() == p.file_name() && p.canonicalize().is_ok_and(|p| p == *o))
     };
-    let (mut count, mut bytes, mut complete) = (0, 0, true);
+    let mut trees = Vec::new();
     for file in files {
-        let path = Path::new(file);
-        let report = writer
-            .add_tree_if(path, &name(path)?, |p| !is_own(p))
-            .map_err(|e| format!("{file}: {e}"))?;
-        count += report.files;
-        bytes += report.bytes;
-        for (path, reason) in &report.skipped {
-            eprintln!("skipped {}: {reason}", path.display());
-            complete = false;
-        }
+        trees.push((PathBuf::from(file), name(Path::new(file))?));
+    }
+    let report = writer.add_trees_if(&trees, |p| !is_own(p))?;
+    for (path, reason) in &report.skipped {
+        eprintln!("skipped {}: {reason}", path.display());
     }
     let mut file = writer.finish()?;
     if let Some(r) = recovery {
         r.add(&mut file)?;
     }
-    Ok((count, bytes, complete))
+    Ok(report)
 }
 
 /// What to do about an error.
@@ -415,14 +416,20 @@ fn list(args: &Args, archive: &str) -> Result<bool, Failure> {
 fn test_files(archive: &Archive) -> bool {
     let mut walk = archive.walk();
     let (mut good, mut bad) = (0, 0);
+    // What was wrong with the last file.
+    let mut error = None;
     while let Some(e) = walk.next_entry() {
         if !e.is_file() {
             continue;
         }
-        let path = e.path.clone();
-        match io::copy(&mut walk, &mut io::sink()) {
-            Ok(_) => good += 1,
-            Err(e) => {
+        let (path, is_copy) = (e.path.clone(), e.is_copy);
+        // A copy uses the same data, so it is damaged too if the file before it is.
+        if !is_copy {
+            error = io::copy(&mut walk, &mut io::sink()).err();
+        }
+        match &error {
+            None => good += 1,
+            Some(e) => {
                 eprintln!("{path}: {e}");
                 bad += 1;
             }

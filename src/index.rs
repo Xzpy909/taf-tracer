@@ -23,6 +23,9 @@
 //! own. The index says how, and lists the entries. As it comes last, an archive can be written
 //! from the start to the end without going back.
 //!
+//! A file with the same data as another one is a copy. It comes right after that file, or after
+//! another copy of it, and has no data and no size of its own.
+//!
 //! Recovery data can follow after the footer. `src/recovery.rs` explains it.
 //!
 //! Archives with a password have another version, and these differences:
@@ -44,10 +47,16 @@ use std::time::{Duration, SystemTime};
 /// Like in PNG files, this notices programs that change line ends or cut off the highest bit.
 const MAGIC: [u8; 8] = [0xF4, b'T', b'A', b'F', b'\r', b'\n', 0x1A, b'\n'];
 
-/// The versions of the format that this library writes, without and with a password. Until the
-/// first stable release, it only reads these.
-const VERSION: u16 = 1;
-pub(crate) const ENCRYPTED_VERSION: u16 = 2;
+/// The versions of the format that this library writes, without and with a password. All archives
+/// get them, also those without copies, because the header is written before anything is known
+/// about the files. For encrypted archives, another version would also give away that there are
+/// copies.
+const VERSION: u16 = 3;
+const ENCRYPTED_VERSION: u16 = 4;
+pub(crate) const NEWEST_VERSION: u16 = ENCRYPTED_VERSION;
+/// These have no copies and no details from Windows, and are the same otherwise.
+const OLDER_VERSION: u16 = 1;
+const OLDER_ENCRYPTED_VERSION: u16 = 2;
 
 pub(crate) const HEADER: usize = 16;
 pub(crate) const FOOTER: usize = 40;
@@ -75,8 +84,8 @@ pub(crate) fn check_header(h: &[u8]) -> Result<bool> {
         return Err(Error::NotAnArchive);
     }
     match u16::from_le_bytes([h[8], h[9]]) {
-        VERSION => Ok(false),
-        ENCRYPTED_VERSION => Ok(true),
+        OLDER_VERSION | VERSION => Ok(false),
+        OLDER_ENCRYPTED_VERSION | ENCRYPTED_VERSION => Ok(true),
         v => Err(Error::Version(v)),
     }
 }
@@ -235,6 +244,26 @@ impl<'a> Input<'a> {
         }
     }
 
+    /// The opposite of `put_times`.
+    fn times(&mut self, count: usize) -> Result<Vec<Option<SystemTime>>> {
+        let mut seconds = Vec::new();
+        let mut last = 0i64;
+        for _ in 0..count {
+            last = last.wrapping_add(self.signed()?);
+            seconds.push(last);
+        }
+        let mut times = Vec::with_capacity(count);
+        for seconds in seconds {
+            let mut nanos = [0; 4];
+            nanos.copy_from_slice(self.bytes(4)?);
+            times.push(join_time(
+                seconds,
+                u32::from_le_bytes(nanos).min(999_999_999),
+            ));
+        }
+        Ok(times)
+    }
+
     /// How many items follow, which have at least one byte each.
     fn count(&mut self) -> Result<usize> {
         let n = self.number()?;
@@ -248,6 +277,10 @@ impl<'a> Input<'a> {
 const KIND: u8 = 3;
 const HAS_TIME: u8 = 4;
 const HAS_MODE: u8 = 8;
+const IS_COPY: u8 = 16;
+const HAS_CREATED: u8 = 32;
+const HIDDEN: u8 = 64;
+const READ_ONLY: u8 = 128;
 
 /// The time in seconds from the start of 1970, rounded down, and the rest in nanoseconds.
 fn split_time(t: SystemTime) -> (i64, u32) {
@@ -271,6 +304,19 @@ fn join_time(seconds: i64, nanos: u32) -> Option<SystemTime> {
         SystemTime::UNIX_EPOCH.checked_add(whole)
     };
     t?.checked_add(Duration::from_nanos(nanos as u64))
+}
+
+/// First the seconds of all times, as the difference to the one before, and then the rest.
+fn put_times(out: &mut Vec<u8>, times: impl Iterator<Item = SystemTime> + Clone) {
+    let times = times.map(split_time);
+    let mut last = 0;
+    for (seconds, _) in times.clone() {
+        put_signed(out, seconds.wrapping_sub(last));
+        last = seconds;
+    }
+    for (_, nanos) in times {
+        out.extend_from_slice(&nanos.to_le_bytes());
+    }
 }
 
 /// The index, before it is packed. Values of the same kind are next to each other, because that
@@ -297,7 +343,13 @@ pub(crate) fn write(blocks: &[Block], entries: &[Entry]) -> Vec<u8> {
     for e in entries {
         let has = |yes, flag| if yes { flag } else { 0 };
         out.push(
-            e.kind as u8 | has(e.modified.is_some(), HAS_TIME) | has(e.mode.is_some(), HAS_MODE),
+            e.kind as u8
+                | has(e.modified.is_some(), HAS_TIME)
+                | has(e.mode.is_some(), HAS_MODE)
+                | has(e.is_copy, IS_COPY)
+                | has(e.created.is_some(), HAS_CREATED)
+                | has(e.hidden, HIDDEN)
+                | has(e.read_only, READ_ONLY),
         );
     }
     for e in entries {
@@ -306,7 +358,7 @@ pub(crate) fn write(blocks: &[Block], entries: &[Entry]) -> Vec<u8> {
     for e in entries {
         out.extend_from_slice(e.path.as_bytes());
     }
-    for e in entries.iter().filter(|e| e.is_file()) {
+    for e in entries.iter().filter(|e| e.is_file() && !e.is_copy) {
         put(&mut out, e.size);
     }
     for target in entries.iter().filter_map(|e| e.link_target.as_ref()) {
@@ -316,15 +368,8 @@ pub(crate) fn write(blocks: &[Block], entries: &[Entry]) -> Vec<u8> {
     for mode in entries.iter().filter_map(|e| e.mode) {
         put(&mut out, mode as u64);
     }
-    let times = || entries.iter().filter_map(|e| e.modified).map(split_time);
-    let mut last = 0;
-    for (seconds, _) in times() {
-        put_signed(&mut out, seconds.wrapping_sub(last));
-        last = seconds;
-    }
-    for (_, nanos) in times() {
-        out.extend_from_slice(&nanos.to_le_bytes());
-    }
+    put_times(&mut out, entries.iter().filter_map(|e| e.modified));
+    put_times(&mut out, entries.iter().filter_map(|e| e.created));
     out
 }
 
@@ -382,13 +427,21 @@ pub(crate) fn read(data: &[u8], max_memory: u64) -> Result<(Vec<Block>, Vec<Entr
             2 => EntryKind::Symlink,
             _ => return corrupt("unknown kind of entry"),
         };
-        if flags & !(KIND | HAS_TIME | HAS_MODE) != 0 {
-            return corrupt("unknown details of an entry");
+        let mut entry = Entry::new(input.text(length)?, kind);
+        entry.is_copy = flags & IS_COPY != 0;
+        entry.hidden = flags & HIDDEN != 0;
+        entry.read_only = flags & READ_ONLY != 0;
+        if entry.is_copy && !(entry.is_file() && entries.last().is_some_and(Entry::is_file)) {
+            return corrupt("a copy does not come after a file");
         }
-        entries.push(Entry::new(input.text(length)?, kind));
+        entries.push(entry);
     }
+    let mut size = 0;
     for e in entries.iter_mut().filter(|e| e.is_file()) {
-        e.size = input.number()?;
+        if !e.is_copy {
+            size = input.number()?;
+        }
+        e.size = size;
     }
     for e in entries.iter_mut().filter(|e| e.kind == EntryKind::Symlink) {
         let length = input.number()?;
@@ -398,17 +451,24 @@ pub(crate) fn read(data: &[u8], max_memory: u64) -> Result<(Vec<Block>, Vec<Entr
     for (e, _) in entries.iter_mut().zip(flags).filter(with(HAS_MODE)) {
         e.mode = Some(input.number()? as u32 & 0o7777);
     }
-    let mut seconds = Vec::new();
-    let mut last = 0i64;
-    for _ in flags.iter().filter(|f| *f & HAS_TIME != 0) {
-        last = last.wrapping_add(input.signed()?);
-        seconds.push(last);
+    let count = |flag| flags.iter().filter(|f| *f & flag != 0).count();
+    let times = input.times(count(HAS_TIME))?;
+    for ((e, _), t) in entries
+        .iter_mut()
+        .zip(flags)
+        .filter(with(HAS_TIME))
+        .zip(times)
+    {
+        e.modified = t;
     }
-    let times = entries.iter_mut().zip(flags).filter(with(HAS_TIME));
-    for ((e, _), seconds) in times.zip(seconds) {
-        let mut nanos = [0; 4];
-        nanos.copy_from_slice(input.bytes(4)?);
-        e.modified = join_time(seconds, u32::from_le_bytes(nanos).min(999_999_999));
+    let times = input.times(count(HAS_CREATED))?;
+    for ((e, _), t) in entries
+        .iter_mut()
+        .zip(flags)
+        .filter(with(HAS_CREATED))
+        .zip(times)
+    {
+        e.created = t;
     }
     if !input.0.is_empty() {
         return corrupt("unknown data in the index");
@@ -439,8 +499,14 @@ mod tests {
         let mut link = Entry::new("Whiplash/b".into(), EntryKind::Symlink);
         link.link_target = Some("a".into());
         link.modified = join_time(i64::MAX / 4, 0);
-        let folder = Entry::new("Whiplash".into(), EntryKind::Directory);
-        (vec![block], vec![folder, file, link])
+        let mut folder = Entry::new("Whiplash".into(), EntryKind::Directory);
+        folder.hidden = true;
+        let mut copy = Entry::new("Whiplash/c".into(), EntryKind::File);
+        copy.is_copy = true;
+        copy.size = file.size;
+        copy.created = join_time(1_000_000_000, 700);
+        copy.read_only = true;
+        (vec![block], vec![folder, file, copy, link])
     }
 
     #[test]
@@ -457,6 +523,15 @@ mod tests {
         let data = write(&blocks, &entries);
         assert_eq!(read(&data, 1 << 20).unwrap(), (blocks, entries));
         assert!(matches!(read(&data, 512), Err(Error::LimitExceeded(_))));
+    }
+
+    #[test]
+    fn copies_come_after_files() {
+        let (blocks, mut entries) = example();
+        entries.swap(0, 1);
+        let read = |e: &[Entry]| read(&write(&blocks, e), 1 << 20);
+        assert!(matches!(read(&entries), Err(Error::Corrupt(_))));
+        assert!(matches!(read(&entries[2..]), Err(Error::Corrupt(_))));
     }
 
     #[test]

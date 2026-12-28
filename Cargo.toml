@@ -24,6 +24,8 @@ harness = false
 [dependencies]
 aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "parallel", "zeroize"] }
+# Argon2id uses this one too.
+blake2 = { version = "0.11", default-features = false }
 getrandom = { version = "0.4", features = ["std"] }
 reed-solomon-simd = "3.1.0"
 # Only the command uses this one.
