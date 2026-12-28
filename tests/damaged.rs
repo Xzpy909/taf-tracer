@@ -120,11 +120,67 @@ fn wrong_files() {
     for d in [&b""[..], b"PK\x03\x04", &[0; 100]] {
         assert!(matches!(open(d), Err(Error::NotAnArchive)));
     }
-    let mut newer = pack(Profile::Fast);
-    newer[8] = 99;
-    let e = open(&newer).err().unwrap();
-    assert!(matches!(e, Error::Version(99)));
-    assert!(e.to_string().contains("too new"), "{e}");
+}
+
+/// The archives of `tests/data`, without and with a password and recovery data.
+fn examples() -> Vec<Vec<u8>> {
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    ["fast.taf", "encrypted.taf", "recovery.taf"]
+        .iter()
+        .flat_map(|name| [data.join(name), data.join("older").join(name)])
+        .map(|path| std::fs::read(path).unwrap())
+        .collect()
+}
+
+fn error(data: &[u8], password: Option<&str>) -> Error {
+    let reader = Cursor::new(data.to_vec());
+    let limits = Limits::default();
+    match password {
+        Some(p) => Archive::from_reader_with_password(reader, &p.into(), limits),
+        None => Archive::from_reader(reader, limits),
+    }
+    .err()
+    .unwrap()
+}
+
+#[test]
+fn too_new() {
+    // Only the start of a later version is known. The rest can be anything, or missing.
+    let start = |version: u16| {
+        let mut d = examples()[0][..16].to_vec();
+        d[8..10].copy_from_slice(&version.to_le_bytes());
+        d
+    };
+    for version in [NEWEST_FORMAT + 1, 256, u16::MAX] {
+        for rest in [0, 10, 40, 100, 5000] {
+            let mut data = start(version);
+            data[10..].fill(7);
+            data.extend(noise(rest));
+            for password in [None, Some("two words")] {
+                let e = error(&data, password);
+                assert!(matches!(e, Error::Version(v) if v == version), "{e}");
+                assert!(e.is_too_new());
+                assert!(e.to_string().contains("too new"), "{e}");
+                // It stays the same when it goes through an error of the system.
+                assert!(Error::from(std::io::Error::from(e)).is_too_new());
+            }
+        }
+    }
+    assert!(!error(b"PK", None).is_too_new());
+}
+
+/// A damaged version must not look like an archive that is too new, because an update of the
+/// program would not help.
+#[test]
+fn damaged_version() {
+    for good in examples() {
+        for (at, bit) in (8..10).flat_map(|at| (0..8).map(move |bit| (at, bit))) {
+            let mut bad = good.clone();
+            bad[at] ^= 1 << bit;
+            let e = error(&bad, Some("two words"));
+            assert!(matches!(e, Error::Corrupt(_)), "{at} {bit}: {e}");
+        }
+    }
 }
 
 #[test]

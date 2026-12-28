@@ -7,8 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 use taf_tracer::{
-    Archive, ArchiveWriter, EntryKind, Error, ExtractOptions, Limits, Password, Profile, Recovery,
-    RecoveryReport, TreeReport, WriteOptions,
+    Archive, ArchiveWriter, EntryKind, Error, ExtractOptions, Limits, NEWEST_FORMAT, Password,
+    Profile, Recovery, RecoveryReport, TreeReport, WriteOptions,
 };
 
 const HELP: &str = "\
@@ -20,6 +20,7 @@ taf list <archive>
 taf test <archive>
 taf protect [options] <archive>
 taf repair -o <repaired archive> <archive>
+taf version
 
 The first letter of a command is enough, or x for extract.
 
@@ -107,6 +108,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, Failure> {
             "--password-file" => out.password_file = Some(value()?.into()),
             "-f" | "--force" => out.force = true,
             "--no-limits" => out.no_limits = true,
+            "-V" | "--version" => out.words = vec!["version".into()],
             "-h" | "--help" => out.words = vec!["help".into()],
             "--" => out.words.extend(args.by_ref()),
             a if a.starts_with('-') && a.len() > 1 => {
@@ -570,6 +572,13 @@ fn run() -> Result<bool, Failure> {
     match words[..] {
         [] | ["help", ..] => {
             print!("{HELP}");
+            Ok(true)
+        }
+        ["version"] => {
+            println!(
+                "taf {}, for archives up to version {NEWEST_FORMAT} of the format",
+                env!("CARGO_PKG_VERSION")
+            );
             Ok(true)
         }
         ["create" | "c", archive, ..] => create(&args, archive, &args.words[2..]),

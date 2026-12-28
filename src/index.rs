@@ -9,6 +9,9 @@
 //! | 2 bytes | the version of the format |
 //! | 6 bytes | 0 |
 //!
+//! The first 10 bytes must stay like this in all later versions, also for archives with a password.
+//! Older programs read them to find out that an archive is too new for them.
+//!
 //! | Footer | |
 //! |---|---|
 //! | 8 bytes | where the packed index starts |
@@ -38,6 +41,7 @@
 //!   they would say something about the files.
 
 use crate::codec::Method;
+use crate::crypt::LOCK;
 use crate::entry::{Entry, EntryKind};
 use crate::error::{EARLY_END, Error, Result, corrupt};
 use crate::filter::Filter;
@@ -53,10 +57,16 @@ const MAGIC: [u8; 8] = [0xF4, b'T', b'A', b'F', b'\r', b'\n', 0x1A, b'\n'];
 /// copies.
 const VERSION: u16 = 3;
 const ENCRYPTED_VERSION: u16 = 4;
-pub(crate) const NEWEST_VERSION: u16 = ENCRYPTED_VERSION;
 /// These have no copies and no details from Windows, and are the same otherwise.
 const OLDER_VERSION: u16 = 1;
 const OLDER_ENCRYPTED_VERSION: u16 = 2;
+
+/// The newest version of the format that this version of the library can read.
+///
+/// This is not the version of the library, because most releases do not change the format. The
+/// README says which release came with which version of the format. For an archive with a newer
+/// one, [`Error::is_too_new`] returns true.
+pub const NEWEST_FORMAT: u16 = ENCRYPTED_VERSION;
 
 pub(crate) const HEADER: usize = 16;
 pub(crate) const FOOTER: usize = 40;
@@ -86,8 +96,27 @@ pub(crate) fn check_header(h: &[u8]) -> Result<bool> {
     match u16::from_le_bytes([h[8], h[9]]) {
         OLDER_VERSION | VERSION => Ok(false),
         OLDER_ENCRYPTED_VERSION | ENCRYPTED_VERSION => Ok(true),
+        // There never was such a version.
+        0 => corrupt("its start is damaged"),
         v => Err(Error::Version(v)),
     }
+}
+
+/// Whether an archive with an unknown version is really one that this library can read, and only
+/// its version is damaged. The checksum in the footer includes the version, so it says which one
+/// is right. `head` is the start of the archive, with the lock if there is one.
+pub(crate) fn has_damaged_version(head: &[u8], footer: &[u8; FOOTER]) -> bool {
+    (1..=NEWEST_FORMAT).any(|version| {
+        let mut head = head.to_vec();
+        head[8..10].copy_from_slice(&version.to_le_bytes());
+        let len = match check_header(&head) {
+            Ok(true) => HEADER + LOCK,
+            Ok(false) => HEADER,
+            Err(_) => return false,
+        };
+        head.get(..len)
+            .is_some_and(|h| footer[FOOTER - 4..] == footer_check(h, footer))
+    })
 }
 
 /// How the index is packed.

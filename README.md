@@ -173,6 +173,22 @@ What this means for your files:
   something in it.
 - This version also reads the archives from before it had copies and details from Windows.
 - An older version of the library will give a clear error for an archive that is too new for it.
+  `Error::is_too_new` tells this apart from damage, and works without the password. `NEWEST_FORMAT`
+  is the newest version that the library can read.
+
+The version of the format is not the version of taf-tracer, because most releases do not change the
+format. `taf version` shows both. This is which release came with which version of the format:
+
+| Format | taf-tracer | New |
+|---|---|---|
+| 1 | 0.2.0 | the first version |
+| 2 | 0.2.0 | the same with a password |
+| 3 | 0.2.0 | files with the same data are stored once, and details from Windows |
+| 4 | 0.2.0 | the same with a password |
+
+0.2.0 is the first numbered release. Everything before it was called 0.1.0, whatever it could read.
+It writes the versions 3 and 4, and reads all four. Recovery data does not change the version of an
+archive.
  
 In short, the data of all files is cut into blocks, which are packed independently of each other.
 That is why all processors can work at the same time, and why a single file does not need the whole

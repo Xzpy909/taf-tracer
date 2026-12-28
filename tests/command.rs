@@ -59,6 +59,28 @@ fn password_files() {
 }
 
 #[test]
+fn versions() {
+    let folder = Folder::new("versions");
+    let taf = |args: &[&str]| run(&folder, args);
+    for args in [["version"], ["--version"], ["-V"]] {
+        let out = taf(&args);
+        assert!(out.status.success());
+        let expected = format!(
+            "taf {}, for archives up to version {} of the format\n",
+            env!("CARGO_PKG_VERSION"),
+            taf_tracer::NEWEST_FORMAT
+        );
+        assert_eq!(text(&out.stdout), expected);
+    }
+    let mut archive = b"\xF4TAF\r\n\x1A\n".to_vec();
+    archive.extend_from_slice(&[99, 0, 0, 0, 0, 0, 0, 0]);
+    fs::write(folder.path().join("new.taf"), archive).unwrap();
+    let out = taf(&["list", "new.taf"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(text(&out.stderr).contains("version 99 of the format, which is too new"));
+}
+
+#[test]
 fn recovery() {
     let folder = Folder::new("recovery");
     let path = |name: &str| folder.path().join(name);

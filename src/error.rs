@@ -1,3 +1,4 @@
+use crate::index::NEWEST_FORMAT;
 use std::{fmt, io};
 
 /// The result of an operation on an archive.
@@ -11,7 +12,8 @@ pub enum Error {
     Io(io::Error),
     /// The file is not a TAF archive.
     NotAnArchive,
-    /// The archive has a version of the format that this version of the library cannot read.
+    /// The archive has this version of the format, which this version of the library cannot read.
+    /// [`is_too_new`](Self::is_too_new) says whether a newer version of the library is needed.
     Version(u16),
     /// The archive is damaged. The text says what is wrong with it.
     Corrupt(&'static str),
@@ -29,14 +31,26 @@ pub enum Error {
     InvalidInput(String),
 }
 
+impl Error {
+    /// Whether the archive has a newer version of the format than
+    /// [`NEWEST_FORMAT`](crate::NEWEST_FORMAT), so that only a newer version of the library can
+    /// read it.
+    ///
+    /// Opening an archive finds this out before anything else, so it needs no password.
+    pub fn is_too_new(&self) -> bool {
+        matches!(self, Error::Version(v) if *v > NEWEST_FORMAT)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io(e) => e.fmt(f),
             Error::NotAnArchive => f.write_str("not a TAF archive"),
-            Error::Version(v) if *v > crate::index::NEWEST_VERSION => write!(
+            Error::Version(v) if *v > NEWEST_FORMAT => write!(
                 f,
-                "the archive has version {v} of the format, which is too new for this program"
+                "the archive has version {v} of the format, which is too new for this program \
+                 (it reads versions up to {NEWEST_FORMAT})"
             ),
             Error::Version(v) => write!(
                 f,
